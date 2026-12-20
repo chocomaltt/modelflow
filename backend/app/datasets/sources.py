@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .profile import profile_dataset
+from .registry import create_dataset_dir, get_dataset_info, save_info
+from .safety import safe_extract_zip, sniff_file_kind, stream_download, validate_http_url
+
+BUILTIN_DATASETS: dict[str, dict[str, str]] = {
+    "iris": {"name": "Iris (tabular, 3 classes)", "kind": "tabular", "source_type": "sklearn"},
+    "wine": {"name": "Wine (tabular, 3 classes)", "kind": "tabular", "source_type": "sklearn"},
+    "breast_cancer": {"name": "Breast Cancer Wisconsin (tabular, binary)", "kind": "tabular", "source_type": "sklearn"},
+    "diabetes": {"name": "Diabetes (tabular, regression)", "kind": "tabular", "source_type": "sklearn"},
+    "california_housing": {"name": "California Housing (tabular, regression)", "kind": "tabular", "source_type": "sklearn_fetch"},
+    "titanic": {"name": "Titanic Survival (tabular, binary)", "kind": "tabular", "source_type": "url"},
+    "mnist": {"name": "MNIST Handwritten Digits (28x28x1, 10 classes)", "kind": "image", "source_type": "hf", "repo": "ylecun/mnist"},
+    "fashion_mnist": {"name": "Fashion-MNIST (28x28x1, 10 classes)", "kind": "image", "source_type": "hf", "repo": "zalando-datasets/fashion_mnist"},
+    "cifar10": {"name": "CIFAR-10 (32x32x3, 10 classes)", "kind": "image", "source_type": "hf", "repo": "uoft-cs/cifar10"},
+    "imdb": {"name": "IMDB Movie Reviews (text, binary)", "kind": "text", "source_type": "hf", "repo": "stanfordnlp/imdb"},
+}
+
+
+def _finalize_profile(ds_id: str, ds_dir: Path, selected_csv: str | None = None) -> dict[str, Any]:
+    info = get_dataset_info(ds_id)
+    prof = profile_dataset(ds_dir / "raw", selected_csv=selected_csv)
+    info["profile"] = prof
+    save_info(ds_id, info)
+    return get_dataset_info(ds_id)
+
+
+def load_builtin_source(name: str) -> dict[str, Any]:
+    if name not in BUILTIN_DATASETS:
+        raise ValueError(f"Unknown builtin dataset {name!r}. Options: {list(BUILTIN_DATASETS)}")
+
+    spec = BUILTIN_DATASETS[name]
+    stype = spec["source_type"]
+
+    if stype in ("sklearn", "sklearn_fetch"):
+        from sklearn import datasets as sk_ds
+
+        ds_id, ds_dir = create_dataset_dir(name=name, source=f"builtin:{name}")
+        try:
+            if name == "iris":
+                bunch = sk_ds.load_iris(as_frame=True)
+            elif name == "wine":
+                bunch = sk_ds.load_wine(as_frame=True)
+            elif name == "breast_cancer":
+                bunch = sk_ds.load_breast_cancer(as_frame=True)
+            elif name == "diabetes":
+                bunch = sk_ds.load_diabetes(as_frame=True)
+            elif name == "california_housing":
+                bunch = sk_ds.fetch_california_housing(as_frame=True)
+            else:
+                raise ValueError(name)
+
+            df = bunch.frame.copy()
+            target_names = getattr(bunch, "target_names", None)
+            if target_names is not None and len(target_names) > 0:
+                tcol = df.columns[-1]
+                df[tcol] = df[tcol].map(lambda idx: str(target_names[int(idx)]))
+
+            df.to_csv(ds_dir / "raw" / f"{name}.csv", index=False)
+            return _finalize_profile(ds_id, ds_dir)
+        except Exception:
+            shutil.rmtree(ds_dir, ignore_errors=True)
+            raise
+
+    if stype == "url" and name == "titanic":
+        return load_url_source(
+            "https://raw.githubusercontent.com/datasciencedojo/datasets/master/titanic.csv",
+            name="titanic",
+        )
+
+    if stype == "hf":
+        return load_hf_source(repo_id=spec["repo"], name=name)
+
+    raise ValueError(f"Unhandled builtin {name!r}")
+
+
+def load_url_source(url: str, name: str | None = None) -> dict[str, Any]:
+    clean_url = validate_http_url(url)
+    ds_name = name or clean_url.rstrip("/").split("/")[-1].split("?")[0] or "url_dataset"
+    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"url:{clean_url}")
+    raw_dir = ds_dir / "raw"
+    tmp_file = ds_dir / "_download.tmp"
+    try:
+        stream_download(clean_url, tmp_file)
+        kind = sniff_file_kind(tmp_file)
+        if kind == "zip":
+            safe_extract_zip(tmp_file, raw_dir)
+            tmp_file.unlink(missing_ok=True)
+        else:
+            fname = ds_name if ds_name.lower().endswith((".csv", ".tsv")) else f"{ds_name}.csv"
+            shutil.move(str(tmp_file), str(raw_dir / fname))
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise
+
+
+def load_upload_source(filename: str, content: bytes) -> dict[str, Any]:
+    from ..config import MAX_DOWNLOAD_BYTES
+
+    if len(content) > MAX_DOWNLOAD_BYTES:
+        raise ValueError(f"Upload exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
+    clean_name = Path(filename or "upload.csv").name
+    ds_id, ds_dir = create_dataset_dir(name=Path(clean_name).stem, source=f"upload:{clean_name}")
+    raw_dir = ds_dir / "raw"
+    tmp_file = ds_dir / "_upload.tmp"
+    try:
+        tmp_file.write_bytes(content)
+        kind = sniff_file_kind(tmp_file)
+        if kind == "zip" or clean_name.lower().endswith(".zip"):
+            safe_extract_zip(tmp_file, raw_dir)
+            tmp_file.unlink(missing_ok=True)
+        else:
+            out_name = clean_name if clean_name.lower().endswith((".csv", ".tsv")) else f"{clean_name}.csv"
+            shutil.move(str(tmp_file), str(raw_dir / out_name))
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise
+
+
+def load_hf_source(
+    repo_id: str,
+    config: str | None = None,
+    split: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    import datasets as hf_datasets
+
+    ds_name = name or repo_id.split("/")[-1]
+    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"hf:{repo_id}")
+    raw_dir = ds_dir / "raw"
+    try:
+        loaded = hf_datasets.load_dataset(
+            repo_id,
+            name=config or None,
+            split=split or None,
+        )
+        if isinstance(loaded, hf_datasets.DatasetDict):
+            if "train" in loaded:
+                ds = loaded["train"]
+            else:
+                ds = loaded[next(iter(loaded.keys()))]
+        else:
+            ds = loaded
+
+        # Inspect features for Image + Label
+        img_col = None
+        label_col = None
+        class_names: list[str] = []
+        for col, feat in ds.features.items():
+            if isinstance(feat, hf_datasets.Image) and img_col is None:
+                img_col = col
+            elif isinstance(feat, hf_datasets.ClassLabel) and label_col is None:
+                label_col = col
+                class_names = list(feat.names)
+
+        if img_col is not None and label_col is None and "label" in ds.features:
+            label_col = "label"
+
+        if img_col is not None and label_col is not None:
+            max_imgs = min(len(ds), 60_000)
+            ds = ds.select(range(max_imgs))
+            first_arr = np.asarray(ds[0][img_col])
+            uniform = True
+            target_shape = first_arr.shape
+            arrs: list[np.ndarray] = []
+            labels: list[int] = []
+
+            for i in range(max_imgs):
+                row = ds[i]
+                arr = np.asarray(row[img_col], dtype=np.uint8)
+                if arr.shape != target_shape:
+                    uniform = False
+                    break
+                if arr.ndim == 2:
+                    arr = arr[..., None]
+                arrs.append(arr)
+                labels.append(int(row[label_col]))
+
+            if uniform and arrs:
+                images = np.stack(arrs, axis=0)
+                lbl_arr = np.asarray(labels, dtype=np.int64)
+                if not class_names:
+                    uniq = sorted(set(labels))
+                    class_names = [str(u) for u in uniq]
+                np.savez(raw_dir / "hf_dataset.npz", images=images, labels=lbl_arr)
+                (raw_dir / "hf_meta.json").write_text(
+                    json.dumps(
+                        {
+                            "count": int(len(images)),
+                            "image_shape": list(images.shape[1:]),
+                            "class_names": class_names,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                # Variable-size HF images -> write PNGs up to 20k
+                from PIL import Image
+
+                cap = min(len(ds), 20_000)
+                for i in range(cap):
+                    row = ds[i]
+                    lbl = int(row[label_col])
+                    cname = class_names[lbl] if lbl < len(class_names) else str(lbl)
+                    cdir = raw_dir / cname
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    pil_img = row[img_col]
+                    if not isinstance(pil_img, Image.Image):
+                        pil_img = Image.fromarray(np.asarray(pil_img, dtype=np.uint8))
+                    pil_img.save(cdir / f"{i:06d}.png")
+        else:
+            cap = min(len(ds), 200_000)
+            ds_sub = ds.select(range(cap))
+            df = ds_sub.to_pandas()
+            if not isinstance(df, pd.DataFrame):
+                df = pd.DataFrame(df)
+            df.to_csv(raw_dir / "hf_data.csv", index=False)
+
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise
+
+
+def load_kaggle_source(slug: str, username: str, key: str) -> dict[str, Any]:
+    clean_slug = slug.strip().strip("/")
+    parts = clean_slug.split("/")
+    if len(parts) != 2 or not all(parts):
+        raise ValueError("Kaggle dataset slug must be in 'owner/dataset' format.")
+    if not username or not key:
+        raise ValueError("Kaggle username and API key are required.")
+
+    owner, dataset_name = parts
+    url = f"https://www.kaggle.com/api/v1/datasets/download/{owner}/{dataset_name}"
+    ds_id, ds_dir = create_dataset_dir(name=dataset_name, source=f"kaggle:{clean_slug}")
+    raw_dir = ds_dir / "raw"
+    tmp_zip = ds_dir / "_kaggle.zip"
+    try:
+        # Credentials passed per request only; never written to disk or logs.
+        stream_download(url, tmp_zip, auth=(username, key))
+        kind = sniff_file_kind(tmp_zip)
+        if kind == "zip":
+            safe_extract_zip(tmp_zip, raw_dir)
+            tmp_zip.unlink(missing_ok=True)
+        else:
+            shutil.move(str(tmp_zip), str(raw_dir / f"{dataset_name}.csv"))
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise
+
+
+def load_gdrive_source(url: str, name: str | None = None) -> dict[str, Any]:
+    import gdown
+
+    clean_url = validate_http_url(url)
+    ds_name = name or "gdrive_dataset"
+    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"gdrive:{clean_url}")
+    raw_dir = ds_dir / "raw"
+    try:
+        if "/folders/" in clean_url:
+            gdown.download_folder(clean_url, output=str(raw_dir), quiet=True, use_cookies=False)
+        else:
+            tmp_out = ds_dir / "_gdrive.tmp"
+            out_path = gdown.download(clean_url, output=str(tmp_out), fuzzy=True, quiet=True)
+            if not out_path or not Path(out_path).exists():
+                raise RuntimeError("gdown failed to download public Google Drive link.")
+            out_p = Path(out_path)
+            if sniff_file_kind(out_p) == "zip":
+                safe_extract_zip(out_p, raw_dir)
+                out_p.unlink(missing_ok=True)
+            else:
+                shutil.move(str(out_p), str(raw_dir / "gdrive_data.csv"))
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise
