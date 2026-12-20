@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+runtimes/**/.venv/
+
+# Node / Vite
+node_modules/
+frontend/dist/
+frontend/.vite/
+playwright-report/
+test-results/
+
+# Data & runtime artifacts
+data/
+*.keras
+*.h5
+*.tflite
+*.onnx
+*.pt
+*.pt2
+*.npz
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & IDE
+.env
+.vscode/
+.DS_Store

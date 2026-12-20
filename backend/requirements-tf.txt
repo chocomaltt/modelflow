@@ -1,0 +1,8 @@
+tensorflow[and-cuda]==2.21.0
+keras==3.15.1
+ai-edge-litert>=2.0
+pydantic>=2.9
+numpy>=2.0
+onnx>=1.16
+onnxruntime>=1.19
+pytest>=8.0
