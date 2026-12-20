@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from typing import Any
 
 
 def detect_tensorflow() -> dict[str, Any]:
     try:
         import os
+
         os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
         import tensorflow as tf
         import keras
 
-        gpus = [d.name for d in tf.config.list_physical_devices("GPU")]
+        gpus: list[str] = []
+        for d in tf.config.list_physical_devices("GPU"):
+            try:
+                details = tf.config.experimental.get_device_details(d)
+                gpus.append(details.get("device_name") or d.name)
+            except Exception:
+                gpus.append(d.name)
+
         formats: dict[str, list[str]] = {
             "keras": ["none", "int8"],
             "h5": ["none"],
@@ -27,11 +36,13 @@ def detect_tensorflow() -> dict[str, Any]:
             onnx_quants = ["none"]
             try:
                 import onnxruntime.quantization  # noqa: F401
+
                 onnx_quants.extend(["dynamic_int8", "static_int8"])
             except Exception:
                 pass
             try:
                 import onnxconverter_common  # noqa: F401
+
                 onnx_quants.append("float16")
             except Exception:
                 pass
@@ -68,9 +79,10 @@ def detect_pytorch() -> dict[str, Any]:
         ts_quants = ["none", "float16"]
         try:
             if hasattr(torch, "ao") and hasattr(torch.ao, "quantization"):
-                # Quick verification that quantize_dynamic works
-                m = torch.nn.Linear(4, 2)
-                _ = torch.ao.quantization.quantize_dynamic(m, {torch.nn.Linear}, dtype=torch.qint8)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    m = torch.nn.Linear(4, 2)
+                    _ = torch.ao.quantization.quantize_dynamic(m, {torch.nn.Linear}, dtype=torch.qint8)
                 ts_quants.append("dynamic_int8")
         except Exception:
             pass
@@ -90,11 +102,13 @@ def detect_pytorch() -> dict[str, Any]:
             onnx_quants = ["none"]
             try:
                 import onnxruntime.quantization  # noqa: F401
+
                 onnx_quants.extend(["dynamic_int8", "static_int8"])
             except Exception:
                 pass
             try:
                 import onnxconverter_common  # noqa: F401
+
                 onnx_quants.append("float16")
             except Exception:
                 pass

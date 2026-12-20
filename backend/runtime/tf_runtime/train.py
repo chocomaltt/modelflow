@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from .common import compute_eval_metrics, emit, load_job_and_data, should_stop
+from ..common import compute_eval_metrics, emit, load_job_and_data, should_stop
 
 
 def _make_optimizer(opt_id: str, lr: float, params: dict[str, Any]):
