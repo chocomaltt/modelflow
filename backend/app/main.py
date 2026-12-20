@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIST
 from .jobs.manager import JobManager
-from .routers import catalog, datasets, graph, jobs, system
+from .routers import catalog, datasets, graph, jobs, suggest, system
 
 
 def create_app(job_manager: JobManager | None = None) -> FastAPI:
@@ -29,6 +29,7 @@ def create_app(job_manager: JobManager | None = None) -> FastAPI:
     app.include_router(graph.router)
     app.include_router(datasets.router)
     app.include_router(jobs.router)
+    app.include_router(suggest.router)
 
     if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
         assets_dir = FRONTEND_DIST / "assets"
