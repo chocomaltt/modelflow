@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -39,18 +39,34 @@ function CanvasInner() {
   const selectNode = useStore((s) => s.selectNode)
   const addNode = useStore((s) => s.addNode)
   const scheduleValidate = useStore((s) => s.scheduleValidate)
+  const drawerOpen = useStore((s) => s.drawerOpen)
   const undo = useStore((s) => s.undo)
   const redo = useStore((s) => s.redo)
 
-  const rfNodes = useMemo<FlowNode[]>(
-    () =>
-      toFlowNodes(graph).map((n) => ({
-        ...n,
-        selected: n.id === selectedNodeId,
-      })),
-    [graph, selectedNodeId],
+  const [rfNodes, setRfNodes] = useState<FlowNode[]>(() =>
+    toFlowNodes(graph).map((n) => ({ ...n, selected: n.id === selectedNodeId })),
   )
-  const rfEdges = useMemo<FlowEdge[]>(() => toFlowEdges(graph), [graph])
+  const [rfEdges, setRfEdges] = useState<FlowEdge[]>(() => toFlowEdges(graph))
+
+  // Sync store graph -> React Flow state while preserving React Flow's `measured` dimensions
+  useEffect(() => {
+    setRfNodes((prev) => {
+      const prevById = new Map(prev.map((n) => [n.id, n]))
+      return toFlowNodes(graph).map((n) => {
+        const existing = prevById.get(n.id)
+        return existing
+          ? {
+              ...n,
+              selected: n.id === selectedNodeId,
+              measured: existing.measured,
+              width: existing.width,
+              height: existing.height,
+            }
+          : { ...n, selected: n.id === selectedNodeId }
+      })
+    })
+    setRfEdges(toFlowEdges(graph))
+  }, [graph, selectedNodeId])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -75,56 +91,59 @@ function CanvasInner() {
   const onNodesChange = useCallback(
     (changes: NodeChangeset<FlowNode>) => {
       const list = changes.toArray()
-      // Handle selection updates cleanly
       for (const ch of list) {
         if (ch.type === 'select' && ch.selected) {
           selectNode(ch.id)
         }
       }
-      // Prevent deleting required singleton nodes
+
       const hasRemove = list.some((c) => c.type === 'remove')
-      const filtered = hasRemove
-        ? list.filter((c) => {
-            if (c.type !== 'remove') return true
-            const n = graph.nodes.find((gn) => gn.id === c.id)
-            return n && n.type !== 'Dataset' && n.type !== 'Output' && n.type !== 'Trainer'
-          })
-        : list
-      if (filtered.length === 0) return
+      const hasDragEnd = list.some((c) => c.type === 'position' && c.dragging === false)
 
-      const nextRfNodes =
-        filtered.length === list.length
-          ? changes.applyTo(rfNodes)
-          : rfNodes.filter(
-              (n) => !filtered.some((c) => c.type === 'remove' && c.id === n.id),
-            )
-      const next = fromFlow(nextRfNodes, rfEdges)
-      // Remove orphan edges if nodes were removed
-      const liveIds = new Set(next.nodes.map((n) => n.id))
-      const cleanEdges = next.edges.filter((e) => liveIds.has(e.source) && liveIds.has(e.target))
-
-      if (hasRemove) {
-        setGraph({ ...next, edges: cleanEdges }, true)
-      } else {
-        setGraphSilently(next.nodes, cleanEdges)
-      }
+      setRfNodes((prev) => {
+        let next = changes.applyTo(prev)
+        if (hasRemove) {
+          // Restore any accidentally removed required singleton nodes
+          const missingSingletons = prev.filter(
+            (p) =>
+              (p.data.mfType === 'Dataset' ||
+                p.data.mfType === 'Output' ||
+                p.data.mfType === 'Trainer') &&
+              !next.some((n) => n.id === p.id),
+          )
+          if (missingSingletons.length > 0) {
+            next = [...next, ...missingSingletons]
+          }
+        }
+        if (hasRemove) {
+          const liveIds = new Set(next.map((n) => n.id))
+          const mf = fromFlow(next, rfEdges)
+          const cleanEdges = mf.edges.filter((e) => liveIds.has(e.source) && liveIds.has(e.target))
+          queueMicrotask(() => setGraph({ ...mf, edges: cleanEdges }, true))
+        } else if (hasDragEnd) {
+          const mf = fromFlow(next, rfEdges)
+          queueMicrotask(() => setGraphSilently(mf.nodes, mf.edges))
+        }
+        return next
+      })
     },
-    [rfNodes, rfEdges, graph.nodes, selectNode, setGraph, setGraphSilently],
+    [rfEdges, selectNode, setGraph, setGraphSilently],
   )
 
   const onEdgesChange = useCallback(
     (changes: EdgeChangeset<FlowEdge>) => {
       const list = changes.toArray()
       const hasRemove = list.some((c) => c.type === 'remove')
-      const nextRfEdges = changes.applyTo(rfEdges)
-      const next = fromFlow(rfNodes, nextRfEdges)
-      if (hasRemove) {
-        setGraph(next, true)
-      } else {
-        setGraphSilently(next.nodes, next.edges)
-      }
+      setRfEdges((prev) => {
+        const next = changes.applyTo(prev)
+        if (hasRemove) {
+          const mf = fromFlow(rfNodes, next)
+          queueMicrotask(() => setGraph(mf, true))
+        }
+        return next
+      })
     },
-    [rfNodes, rfEdges, setGraph, setGraphSilently],
+    [rfNodes, setGraph],
   )
 
   const isValidConnection = useCallback<IsValidConnection<FlowEdge>>(
@@ -166,13 +185,11 @@ function CanvasInner() {
     [screenToFlowPosition, addNode],
   )
 
-  // Fit view when node count jumps from template apply
+  // Fit view smoothly when node count or drawer layout changes
   useEffect(() => {
-    if (graph.nodes.length > 0 && graph.nodes.every((n) => n.position.x % 260 === 0)) {
-      const t = window.setTimeout(() => fitView({ padding: 0.25, duration: 200 }), 40)
-      return () => window.clearTimeout(t)
-    }
-  }, [graph.nodes.length, fitView])
+    const t = window.setTimeout(() => fitView({ padding: 0.22, duration: 220 }), 120)
+    return () => window.clearTimeout(t)
+  }, [graph.nodes.length, drawerOpen, fitView])
 
   return (
     <div className="relative h-full flex-1 bg-[#090b10]" onDragOver={onDragOver} onDrop={onDrop}>
@@ -187,16 +204,17 @@ function CanvasInner() {
         isValidConnection={isValidConnection}
         onPaneClick={() => selectNode(null)}
         fitView
-        fitViewOptions={{ padding: 0.25 }}
+        fitViewOptions={{ padding: 0.22 }}
         deleteKeyCode={['Backspace', 'Delete']}
         proOptions={{ hideAttribution: true }}
       >
         <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} color="#1e293b" />
         <Controls position="bottom-left" />
         <MiniMap
-          position="bottom-right"
+          position="top-right"
           pannable
           zoomable
+          style={{ width: 140, height: 86 }}
           nodeColor="#334155"
           maskColor="rgba(9, 11, 16, 0.7)"
         />

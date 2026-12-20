@@ -157,7 +157,7 @@ export const useStore = create<ModelFlowState>((set, get) => ({
 
   drawerOpen: false,
   drawerTab: 'charts',
-  suggestionsOpen: true,
+  suggestionsOpen: false,
   settingsOpen: false,
   settings: loadSettings(),
 

@@ -117,7 +117,8 @@ def build_template(
             specs.append((f"n{idx}", "MaxPooling2D", {"pool_size": [2, 2], "strides": [2, 2], "padding": "valid"}))
             idx += 1
             filters = min(256, filters * 2)
-        specs.append((f"n{idx}", "GlobalAveragePooling2D", {}))
+        pool_head = "Flatten" if min_hw <= 32 else "GlobalAveragePooling2D"
+        specs.append((f"n{idx}", pool_head, {}))
         idx += 1
         specs.append((f"n{idx}", "Dense", {"units": 128, "activation": "relu"}))
         idx += 1

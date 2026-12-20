@@ -45,4 +45,4 @@ test-web:
 test: test-api test-tf test-torch test-web
 
 e2e:
-	cd backend && PYTHONPATH=$(ROOT)/backend $(API_PY) -m pytest tests/e2e -q
+	cd frontend && node e2e/modelflow.spec.mjs

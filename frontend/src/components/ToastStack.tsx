@@ -8,7 +8,7 @@ export function ToastStack() {
   if (toasts.length === 0) return null
 
   return (
-    <div className="fixed bottom-12 right-4 z-50 flex flex-col gap-2">
+    <div className="fixed top-16 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2 pointer-events-none">
       {toasts.map((t) => {
         const cls =
           t.kind === 'error'
@@ -21,7 +21,7 @@ export function ToastStack() {
         return (
           <div
             key={t.id}
-            className={`flex max-w-sm items-start gap-2 rounded-xl border px-3 py-2 text-xs shadow-xl backdrop-blur ${cls}`}
+            className={`pointer-events-auto flex max-w-md items-start gap-2 rounded-xl border px-3 py-2 text-xs shadow-xl backdrop-blur ${cls}`}
           >
             <span className="flex-1 leading-snug">{t.text}</span>
             <button type="button" onClick={() => dismiss(t.id)} className="opacity-60 hover:opacity-100">
