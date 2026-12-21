@@ -10,8 +10,16 @@ DATA_DIR = Path(os.environ.get("MODELFLOW_DATA_DIR", str(PROJECT_ROOT / "data"))
 DATASETS_DIR = DATA_DIR / "datasets"
 JOBS_DIR = DATA_DIR / "jobs"
 
-MAX_DOWNLOAD_MB = int(os.environ.get("MODELFLOW_MAX_DOWNLOAD_MB", "1024"))
+MAX_DOWNLOAD_MB = int(os.environ.get("MODELFLOW_MAX_DOWNLOAD_MB", "250"))
 MAX_DOWNLOAD_BYTES = MAX_DOWNLOAD_MB * 1024 * 1024
+
+DEBUG = os.environ.get("MODELFLOW_DEBUG", "").strip().lower() in ("1", "true", "yes")
+_raw_hosts = os.environ.get("MODELFLOW_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]")
+ALLOWED_HOSTS: list[str] = [h.strip() for h in _raw_hosts.split(",") if h.strip()] or [
+    "127.0.0.1",
+    "localhost",
+    "[::1]",
+]
 
 TF_PYTHON = os.environ.get(
     "MODELFLOW_TF_PYTHON",

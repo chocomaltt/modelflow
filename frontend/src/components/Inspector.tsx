@@ -67,6 +67,7 @@ export function Inspector() {
         {!isSingleton && (
           <button
             type="button"
+            aria-label="Delete node"
             onClick={() => removeNode(node.id)}
             title="Delete node"
             className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-400"

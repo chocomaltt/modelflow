@@ -14,6 +14,8 @@ def analyze_topology(graph: Graph) -> tuple[list[str], list[str], dict[str, list
     Returns (topo_order, global_errors, incoming_map, outgoing_map).
     """
     global_errors: list[str] = []
+    if len(graph.nodes) > 200:
+        global_errors.append(f"Graph exceeds maximum supported node count ({len(graph.nodes)} > 200).")
     node_map: dict[str, Node] = {}
     for n in graph.nodes:
         if n.id in node_map:
@@ -160,6 +162,7 @@ def validate_graph(
 
     total_params = 0
     trainable_params = 0
+    has_batch_norm = any(n.type == "BatchNormalization" for n in graph.nodes)
 
     for nid in topo:
         node = node_map[nid]
@@ -177,7 +180,9 @@ def validate_graph(
         )
 
         if node.type == "Trainer":
-            t_errs, t_warns = validate_trainer_params(trainer_params, framework, resolved, capabilities)
+            t_errs, t_warns = validate_trainer_params(
+                trainer_params, framework, resolved, capabilities, has_batch_norm=has_batch_norm
+            )
             errs.extend(t_errs)
             warns.extend(t_warns)
 
@@ -197,7 +202,9 @@ def validate_graph(
     # Also capture any nodes not in topo (due to cycle) with basic framework checks
     for nid, node in node_map.items():
         if nid not in out_shapes and node.type == "Trainer":
-            t_errs, t_warns = validate_trainer_params(trainer_params, framework, resolved, capabilities)
+            t_errs, t_warns = validate_trainer_params(
+                trainer_params, framework, resolved, capabilities, has_batch_norm=has_batch_norm
+            )
             node_vals[nid].errors.extend(t_errs)
             node_vals[nid].warnings.extend(t_warns)
 

@@ -156,7 +156,7 @@ def run_torch_exports(
                     raise ValueError(f"Unsupported torchscript quantization {quant!r}")
 
             elif fmt == "torch_export":
-                batch_dim = torch.export.Dim("batch", min=1, max=max(8, len(x_train) + len(x_val) + 1000))
+                batch_dim = torch.export.Dim("batch", min=1)
                 try:
                     ep = torch.export.export(
                         model_cpu,
@@ -178,7 +178,7 @@ def run_torch_exports(
                 base_onnx = job_dir / "_base_torch.onnx"
                 exported = False
                 try:
-                    batch_dim = torch.export.Dim("batch", min=1, max=max(8, len(x_train) + len(x_val) + 1000))
+                    batch_dim = torch.export.Dim("batch", min=1)
                     torch.onnx.export(
                         model_cpu,
                         (ex2,),
@@ -214,7 +214,10 @@ def run_torch_exports(
         except Exception as exc:
             err_msg = str(exc)
             warnings.append(f"Export failed: {exc}")
-            size_bytes = out_path.stat().st_size if out_path.exists() else 0
+            # Never leave a corrupt/partial artifact downloadable on export failure
+            if out_path != baseline_path and out_path.exists():
+                out_path.unlink(missing_ok=True)
+            size_bytes = 0
 
         rec = {
             "format": fmt,

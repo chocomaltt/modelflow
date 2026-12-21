@@ -14,7 +14,7 @@ An n8n-style drag-and-drop web studio for designing, validating, training (GPU),
   | TensorFlow/Keras | `h5` (`.h5`) | `none` |
   | TensorFlow/Keras | `savedmodel` (`.zip`) | `none` |
   | TensorFlow/Keras | `tflite` (`.tflite`) | `none`, `dynamic`, `float16`, `int8` (with optional `int8_io`) |
-  | TensorFlow/Keras | `onnx` (`.onnx`, via `tf2onnx`) | `none`, `dynamic_int8`, `static_int8` |
+  | TensorFlow/Keras | `onnx` (`.onnx`, via `tf2onnx`) | `none`, `dynamic_int8`, `static_int8`, `float16` |
   | PyTorch | `pt_state_dict` (`.pt`) | `none`, `float16`, `bfloat16` |
   | PyTorch | `torchscript` (`.pt`) | `none`, `float16`, `dynamic_int8` |
   | PyTorch | `torch_export` (`.pt2`) | `none` |

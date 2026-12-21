@@ -15,6 +15,14 @@ def _var(nid: str) -> str:
     return f"x_{clean}"
 
 
+def _pair(val: Any, default: tuple[int, int]) -> tuple[int, int]:
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        return (val, val)
+    return (int(val[0]), int(val[1]))
+
+
 def generate_keras_model_def(
     graph: Graph,
     meta: DatasetMeta,
@@ -91,9 +99,9 @@ def generate_keras_model_def(
             )
         elif ntype == "Conv2D":
             src = inc_vars[0]
-            ks = tuple(int(x) for x in p.get("kernel_size", [3, 3]))
-            st = tuple(int(x) for x in p.get("strides", [1, 1]))
-            dl = tuple(int(x) for x in p.get("dilation_rate", [1, 1]))
+            ks = _pair(p.get("kernel_size"), (3, 3))
+            st = _pair(p.get("strides"), (1, 1))
+            dl = _pair(p.get("dilation_rate"), (1, 1))
             lines.append(
                 f"    {v} = layers.Conv2D("
                 f"filters={int(p.get('filters', 32))}, "
@@ -109,17 +117,19 @@ def generate_keras_model_def(
             )
         elif ntype == "MaxPooling1D":
             src = inc_vars[0]
+            ps_1d = int(p.get("pool_size", 2))
+            st_1d = int(p.get("strides", ps_1d)) if p.get("strides") is not None else ps_1d
             lines.append(
                 f"    {v} = layers.MaxPooling1D("
-                f"pool_size={int(p.get('pool_size', 2))}, "
-                f"strides={int(p.get('strides', 2))}, "
+                f"pool_size={ps_1d}, "
+                f"strides={st_1d}, "
                 f"padding={str(p.get('padding', 'valid'))!r}, "
                 f"name={nid!r})({src})"
             )
         elif ntype == "MaxPooling2D":
             src = inc_vars[0]
-            ps = tuple(int(x) for x in p.get("pool_size", [2, 2]))
-            st = tuple(int(x) for x in p.get("strides", [2, 2]))
+            ps = _pair(p.get("pool_size"), (2, 2))
+            st = _pair(p.get("strides"), (2, 2))
             lines.append(
                 f"    {v} = layers.MaxPooling2D("
                 f"pool_size={ps!r}, "
@@ -129,8 +139,8 @@ def generate_keras_model_def(
             )
         elif ntype == "AveragePooling2D":
             src = inc_vars[0]
-            ps = tuple(int(x) for x in p.get("pool_size", [2, 2]))
-            st = tuple(int(x) for x in p.get("strides", [2, 2]))
+            ps = _pair(p.get("pool_size"), (2, 2))
+            st = _pair(p.get("strides"), (2, 2))
             lines.append(
                 f"    {v} = layers.AveragePooling2D("
                 f"pool_size={ps!r}, "
@@ -259,6 +269,7 @@ def generate_keras_train_py(
 
     return f'''from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import numpy as np
@@ -269,7 +280,7 @@ from model_def import build_model
 
 def make_optimizer():
     lr = {lr!r}
-    params = {json.dumps(opt_params)}
+    params = {opt_params!r}
     opt = {opt_id!r}
     if opt == "sgd":
         return keras.optimizers.SGD(
@@ -339,8 +350,15 @@ def main():
         keras.mixed_precision.set_global_policy("mixed_float16")
 
     here = Path(__file__).resolve().parent
-    meta = json.loads((here / "meta.json").read_text()) if (here / "meta.json").exists() else {json.dumps(meta.model_dump())}
-    data = np.load(here / "dataset.npz")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", type=Path, default=here / "dataset.npz", help="Path to prepared dataset.npz")
+    args = parser.parse_args()
+    if not args.dataset.exists():
+        raise FileNotFoundError(
+            f"Dataset file not found at {{args.dataset}}. Place dataset.npz beside train.py or pass --dataset <path>."
+        )
+    meta = json.loads((here / "meta.json").read_text()) if (here / "meta.json").exists() else {meta.model_dump()!r}
+    data = np.load(args.dataset)
     x_train = data["x_train"]
     y_train = data["y_train"]
     x_val = data["x_val"]

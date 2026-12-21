@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  findEdgeAtPoint,
   fromFlow,
   isValidMFConnection,
   layerSummary,
@@ -73,5 +74,39 @@ describe('store undo/redo and framework switching', () => {
     expect(useStore.getState().graph.nodes.find((n) => n.type === 'Trainer')?.params.framework).toBe(
       'pytorch',
     )
+  })
+
+  it('inserts a node between connected nodes, shifts downstream, supports undo, and blocks Output->Trainer', () => {
+    useStore.getState().newProject()
+    const g0 = useStore.getState().graph
+    expect(g0.nodes).toHaveLength(4)
+    expect(g0.edges).toHaveLength(3)
+
+    // e2 connects n2 (Dense, x=260) -> n3 (Output, x=520)
+    useStore.getState().insertNodeOnEdge('e2', 'Dropout')
+    const g1 = useStore.getState().graph
+    expect(g1.nodes).toHaveLength(5)
+    expect(g1.edges).toHaveLength(4)
+    const inserted = g1.nodes.find((n) => n.type === 'Dropout')!
+    expect(inserted).toBeTruthy()
+    expect(inserted.position.x).toBe(520)
+    expect(g1.nodes.find((n) => n.id === 'n3')!.position.x).toBe(780)
+    expect(g1.edges.some((e) => e.source === 'n2' && e.target === inserted.id)).toBe(true)
+    expect(g1.edges.some((e) => e.source === inserted.id && e.target === 'n3')).toBe(true)
+
+    // Undo restores original graph
+    useStore.getState().undo()
+    expect(useStore.getState().graph.nodes).toHaveLength(4)
+    expect(useStore.getState().graph.edges).toHaveLength(3)
+
+    // Cannot insert between Output -> Trainer (e3)
+    useStore.getState().insertNodeOnEdge('e3', 'Dropout')
+    expect(useStore.getState().graph.nodes).toHaveLength(4)
+
+    // findEdgeAtPoint finds e1 midpoint and ignores Output->Trainer
+    const fnodes = toFlowNodes(useStore.getState().graph)
+    const fedges = toFlowEdges(useStore.getState().graph)
+    expect(findEdgeAtPoint(fnodes, fedges, { x: 228, y: 36 })).toBe('e1')
+    expect(findEdgeAtPoint(fnodes, fedges, { x: 748, y: 36 })).toBeNull()
   })
 })

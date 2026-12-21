@@ -16,6 +16,14 @@ html, body, #root {
   border-radius: 10px;
 }
 
+.react-flow__pane {
+  cursor: default !important;
+}
+
+.react-flow__pane.dragging {
+  cursor: grabbing !important;
+}
+
 .react-flow__controls {
   background: #111827 !important;
   border: 1px solid #334155 !important;
@@ -35,4 +43,16 @@ html, body, #root {
 .react-flow__minimap {
   background: #0f172a !important;
   border: 1px solid #334155 !important;
+}
+
+.react-flow__selection {
+  background: rgba(56, 189, 248, 0.12) !important;
+  border: 1px solid rgba(56, 189, 248, 0.75) !important;
+  border-radius: 4px;
+}
+
+.react-flow__nodesselection-rect {
+  background: rgba(56, 189, 248, 0.06) !important;
+  border: 1px dashed rgba(56, 189, 248, 0.6) !important;
+  border-radius: 8px;
 }

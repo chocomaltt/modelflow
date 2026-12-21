@@ -19,6 +19,7 @@ const CATEGORY_ORDER = [
 export function Palette() {
   const catalog = useStore((s) => s.catalog)
   const graph = useStore((s) => s.graph)
+  const addNode = useStore((s) => s.addNode)
   const [query, setQuery] = useState('')
 
   const trainer = graph.nodes.find((n) => n.type === 'Trainer')
@@ -50,6 +51,11 @@ export function Palette() {
   const onDragStart = (e: React.DragEvent, type: string) => {
     e.dataTransfer.setData('application/modelflow', type)
     e.dataTransfer.effectAllowed = 'move'
+  }
+
+  const onClickAdd = (type: string) => {
+    const count = graph.nodes.length
+    addNode(type, 160 + (count % 4) * 50, 120 + (count % 5) * 45)
   }
 
   return (
@@ -91,18 +97,21 @@ export function Palette() {
                   const exists = isSingleton && graph.nodes.some((n) => n.type === layer.type)
                   const disabled = !supported || exists
                   return (
-                    <div
+                    <button
                       key={layer.type}
+                      type="button"
+                      disabled={disabled}
                       draggable={!disabled}
                       onDragStart={(e) => onDragStart(e, layer.type)}
+                      onClick={() => onClickAdd(layer.type)}
                       title={
                         !supported
                           ? `Not supported in ${framework}`
                           : exists
                             ? `Already on canvas`
-                            : layer.description
+                            : `${layer.description} (drag or click to add)`
                       }
-                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                      className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
                         disabled
                           ? 'cursor-not-allowed border-slate-800/50 bg-slate-900/30 text-slate-500 opacity-50'
                           : 'cursor-grab border-slate-800 bg-slate-900/80 text-slate-200 hover:border-slate-600 hover:bg-slate-800/80 active:cursor-grabbing'
@@ -113,7 +122,7 @@ export function Palette() {
                         style={{ backgroundColor: color }}
                       />
                       <span className="truncate font-medium">{layer.label}</span>
-                    </div>
+                    </button>
                   )
                 })}
               </div>

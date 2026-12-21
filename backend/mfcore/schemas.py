@@ -64,6 +64,8 @@ class DatasetMeta(BaseModel):
     n_val: int = 0
     feature_names: list[str] = Field(default_factory=list)
     preprocessing: dict[str, Any] = Field(default_factory=dict)
+    truncated: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class NodeValidation(BaseModel):

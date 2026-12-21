@@ -1,22 +1,33 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .config import FRONTEND_DIST
+from .config import ALLOWED_HOSTS, FRONTEND_DIST
 from .jobs.manager import JobManager
 from .routers import catalog, datasets, graph, jobs, suggest, system
 
+CSRF_HEADER_NAME = "x-modelflow-csrf"
+CSRF_HEADER_VALUE = "1"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
-def create_app(job_manager: JobManager | None = None) -> FastAPI:
+
+def create_app(
+    job_manager: JobManager | None = None,
+    allowed_hosts: list[str] | None = None,
+    require_csrf: bool = True,
+) -> FastAPI:
+    hosts = list(allowed_hosts) if allowed_hosts is not None else list(ALLOWED_HOSTS)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         jm = job_manager or JobManager()
         app.state.job_manager = jm
+        app.state.allowed_hosts = hosts
         await jm.start()
         try:
             yield
@@ -24,6 +35,30 @@ def create_app(job_manager: JobManager | None = None) -> FastAPI:
             await jm.stop()
 
     app = FastAPI(title="ModelFlow API", version="0.1.0", lifespan=lifespan)
+    app.state.allowed_hosts = hosts
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    @app.middleware("http")
+    async def csrf_and_security_headers(request: Request, call_next):
+        if (
+            require_csrf
+            and request.url.path.startswith("/api/")
+            and request.method.upper() not in SAFE_METHODS
+            and request.headers.get(CSRF_HEADER_NAME) != CSRF_HEADER_VALUE
+        ):
+            response = JSONResponse(
+                status_code=403,
+                content={"detail": "Missing or invalid X-ModelFlow-CSRF header"},
+            )
+        else:
+            response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     app.include_router(system.router)
     app.include_router(catalog.router)
     app.include_router(graph.router)

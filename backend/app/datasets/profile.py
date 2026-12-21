@@ -131,7 +131,12 @@ def profile_dataset(raw_dir: Path, selected_csv: str | None = None) -> dict[str,
     chosen = selected_csv if (selected_csv and selected_csv in csv_files) else csv_files[0]
     csv_path = raw_dir / chosen
     sep = "\t" if csv_path.suffix.lower() == ".tsv" else ","
-    df = pd.read_csv(csv_path, sep=sep, nrows=200_000)
+    df = pd.read_csv(csv_path, sep=sep, nrows=200_001)
+    truncated = len(df) > 200_000
+    warnings: list[str] = []
+    if truncated:
+        df = df.iloc[:200_000].copy()
+        warnings.append("CSV exceeds 200,000 rows; profiled and prepared using the first 200,000 rows.")
 
     columns: list[dict[str, Any]] = []
     suggested_text_col: str | None = None
@@ -169,4 +174,6 @@ def profile_dataset(raw_dir: Path, selected_csv: str | None = None) -> dict[str,
         "columns": columns,
         "suggested_target": suggested_target,
         "suggested_text_col": suggested_text_col,
+        "truncated": truncated,
+        "warnings": warnings,
     }

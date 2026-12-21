@@ -179,6 +179,7 @@ export function TrainerPanel({ nodeId, params }: TrainerPanelProps) {
           </span>
           <button
             type="button"
+            aria-label="Add export"
             onClick={addExport}
             className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-sky-300 hover:border-sky-500"
           >
@@ -210,6 +211,7 @@ export function TrainerPanel({ nodeId, params }: TrainerPanelProps) {
                   </select>
                   <button
                     type="button"
+                    aria-label={`Remove export ${idx}`}
                     onClick={() => removeExport(idx)}
                     title="Remove export"
                     className="rounded p-1 text-slate-500 hover:text-rose-400"

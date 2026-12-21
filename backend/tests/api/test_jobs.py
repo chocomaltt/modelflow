@@ -104,7 +104,7 @@ def test_job_lifecycle_replay_and_file_security(temp_env: Path):
     jm = JobManager(tf_python=fake_py, torch_python=fake_py)
     app = create_app(job_manager=jm)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
         h = client.get("/api/health").json()
         assert h["status"] == "ok"
         assert h["capabilities"]["tensorflow"]["available"]
@@ -130,7 +130,7 @@ def test_job_lifecycle_replay_and_file_security(temp_env: Path):
 
         # Late WS client receives full replay including epochs and done
         received = []
-        with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+        with client.websocket_connect(f"/ws/jobs/{job_id}", headers={"host": "127.0.0.1:8000"}) as ws:
             while True:
                 ev = ws.receive_json()
                 received.append(ev)
@@ -151,7 +151,7 @@ def test_job_stop_and_error_handling(temp_env: Path):
     err_py = _make_fake_runtime_script(temp_env, "error")
 
     jm_slow = JobManager(tf_python=slow_py, torch_python=slow_py)
-    with TestClient(create_app(jm_slow)) as client:
+    with TestClient(create_app(jm_slow), base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
         iris = load_builtin_source("iris")
         prepare_dataset(iris["id"], {"target": "target"})
         g = _sample_graph(iris["id"])
@@ -167,7 +167,7 @@ def test_job_stop_and_error_handling(temp_env: Path):
         assert det["status"] == "stopped"
 
     jm_err = JobManager(tf_python=err_py, torch_python=err_py)
-    with TestClient(create_app(jm_err)) as client:
+    with TestClient(create_app(jm_err), base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
         iris = load_builtin_source("iris")
         prepare_dataset(iris["id"], {"target": "target"})
         jid = client.post("/api/jobs", json=_sample_graph(iris["id"])).json()["job_id"]

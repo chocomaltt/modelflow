@@ -222,7 +222,7 @@ def test_llm_missing_key_and_mock_fix_filtering(monkeypatch):
 
     # 1. Missing key returns 400 on HTTP endpoint
     jm = JobManager()
-    with TestClient(create_app(jm)) as client:
+    with TestClient(create_app(jm), base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
         res = client.post("/api/suggest/llm", json=g.model_dump())
         assert res.status_code == 400
 

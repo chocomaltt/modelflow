@@ -269,8 +269,13 @@ def run_tf_exports(
             elif fmt == "tflite":
                 w = _convert_tflite(clean_model, job_dir, out_path, quant, options, x_train, meta)
                 warnings.extend(w)
-                _, metric_val, eval_w = _eval_tflite_model(out_path, x_val, y_val, meta)
-                warnings.extend(eval_w)
+                try:
+                    import ai_edge_litert.interpreter  # noqa: F401
+                except Exception:
+                    warnings.append("TFLite evaluation skipped because ai-edge-litert is not installed.")
+                else:
+                    _, metric_val, eval_w = _eval_tflite_model(out_path, x_val, y_val, meta)
+                    warnings.extend(eval_w)
 
             elif fmt == "onnx":
                 base_onnx = job_dir / "_base_tf.onnx"
@@ -294,7 +299,10 @@ def run_tf_exports(
         except Exception as exc:
             err_msg = str(exc)
             warnings.append(f"Export failed: {exc}")
-            size_bytes = out_path.stat().st_size if out_path.exists() else 0
+            # Never leave a corrupt/partial artifact downloadable on export failure
+            if out_path != baseline_path and out_path.exists():
+                out_path.unlink(missing_ok=True)
+            size_bytes = 0
 
         rec = {
             "format": fmt,

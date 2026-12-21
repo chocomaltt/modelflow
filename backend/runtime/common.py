@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -8,9 +9,24 @@ from typing import Any
 import numpy as np
 
 
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    if isinstance(value, np.floating):
+        fv = float(value)
+        return fv if math.isfinite(fv) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    return value
+
+
 def emit(event_type: str, **payload: Any) -> None:
-    msg = {"type": event_type, **payload}
-    sys.stdout.write(json.dumps(msg, default=str) + "\n")
+    msg = _sanitize_json({"type": event_type, **payload})
+    sys.stdout.write(json.dumps(msg, default=str, allow_nan=False) + "\n")
     sys.stdout.flush()
 
 

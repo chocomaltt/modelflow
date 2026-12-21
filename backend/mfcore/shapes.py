@@ -23,16 +23,53 @@ def _conv_out_dim(n: int, k: int, s: int, d: int, padding: str) -> int:
     raise ValueError(f"Unknown padding {padding!r}")
 
 
+def _as_int(val: Any, default: int) -> int | None:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _as_float(val: Any, default: float) -> float | None:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
 def _as_int_pair(val: Any, default: tuple[int, int]) -> tuple[int, int] | None:
     if val is None:
         return default
     if isinstance(val, int) and not isinstance(val, bool):
         return (val, val)
     if isinstance(val, (list, tuple)) and len(val) == 2:
-        try:
-            return (int(val[0]), int(val[1]))
-        except (TypeError, ValueError):
+        a = _as_int(val[0], 0)
+        b = _as_int(val[1], 0)
+        if a is None or b is None:
             return None
+        return (a, b)
     return None
 
 
@@ -66,10 +103,8 @@ def resolve_auto_config(
     if raw_units == "auto" or raw_units is None:
         units = default_units
     else:
-        try:
-            units = int(raw_units)
-        except (TypeError, ValueError):
-            units = default_units
+        parsed_u = _as_int(raw_units, default_units)
+        units = parsed_u if parsed_u is not None else default_units
 
     raw_act = output_params.get("activation", "auto")
     act = default_act if (raw_act == "auto" or raw_act is None) else str(raw_act)
@@ -147,11 +182,9 @@ def infer_node(
     # Regularization sanity
     for reg_key in ("l1", "l2"):
         if reg_key in p:
-            try:
-                if float(p[reg_key]) < 0:
-                    errors.append(f"{reg_key} must be >= 0.")
-            except (TypeError, ValueError):
-                errors.append(f"{reg_key} must be a number.")
+            reg_val = _as_float(p[reg_key], 0.0)
+            if reg_val is None or reg_val < 0:
+                errors.append(f"{reg_key} must be a finite number >= 0.")
 
     if ntype == "Dataset":
         if meta is None:
@@ -186,9 +219,9 @@ def infer_node(
             warnings.append(
                 "Dense on a 4D+ tensor applies only to the last axis; insert Flatten or GlobalAveragePooling2D first."
             )
-        units = int(p.get("units", 64))
-        if units <= 0:
-            errors.append("Dense units must be > 0.")
+        units = _as_int(p.get("units"), 64)
+        if units is None or units <= 0:
+            errors.append("Dense units must be a positive integer.")
             return None, False, 0, 0, errors, warnings
         use_bias = bool(p.get("use_bias", True))
         in_dim = in_shape[-1]
@@ -199,14 +232,17 @@ def infer_node(
         if len(in_shape) != 2:
             errors.append(f"Conv1D expects 2D sequence input (steps, channels), got {list(in_shape)}.")
             return None, False, 0, 0, errors, warnings
-        filters = int(p.get("filters", 32))
-        k = int(p.get("kernel_size", 3))
-        s = int(p.get("strides", 1))
-        d = int(p.get("dilation_rate", 1))
+        filters = _as_int(p.get("filters"), 32)
+        k = _as_int(p.get("kernel_size"), 3)
+        s = _as_int(p.get("strides"), 1)
+        d = _as_int(p.get("dilation_rate"), 1)
         pad = str(p.get("padding", "same"))
         use_bias = bool(p.get("use_bias", True))
-        if filters <= 0 or k <= 0 or s <= 0 or d <= 0:
-            errors.append("Conv1D filters, kernel_size, strides, and dilation_rate must be > 0.")
+        if (
+            filters is None or k is None or s is None or d is None
+            or filters <= 0 or k <= 0 or s <= 0 or d <= 0
+        ):
+            errors.append("Conv1D filters, kernel_size, strides, and dilation_rate must be positive integers.")
             return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
@@ -224,7 +260,7 @@ def infer_node(
         if len(in_shape) != 3:
             errors.append(f"Conv2D expects 3D image input (H, W, C), got {list(in_shape)}.")
             return None, False, 0, 0, errors, warnings
-        filters = int(p.get("filters", 32))
+        filters = _as_int(p.get("filters"), 32)
         ks = _as_int_pair(p.get("kernel_size"), (3, 3))
         st = _as_int_pair(p.get("strides"), (1, 1))
         dl = _as_int_pair(p.get("dilation_rate"), (1, 1))
@@ -236,8 +272,8 @@ def infer_node(
         kh, kw = ks
         sh, sw = st
         dh, dw = dl
-        if filters <= 0 or kh <= 0 or kw <= 0 or sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0:
-            errors.append("Conv2D filters, kernel_size, strides, and dilation_rate must be > 0.")
+        if filters is None or filters <= 0 or kh <= 0 or kw <= 0 or sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0:
+            errors.append("Conv2D filters, kernel_size, strides, and dilation_rate must be positive integers.")
             return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
@@ -256,11 +292,17 @@ def infer_node(
         if len(in_shape) != 2:
             errors.append(f"MaxPooling1D expects 2D sequence input (steps, channels), got {list(in_shape)}.")
             return None, False, 0, 0, errors, warnings
-        ps = int(p.get("pool_size", 2))
-        st = int(p.get("strides", ps))
+        ps = _as_int(p.get("pool_size"), 2)
+        if ps is None or ps <= 0:
+            errors.append("MaxPooling1D pool_size must be a positive integer.")
+            return None, False, 0, 0, errors, warnings
+        st = _as_int(p.get("strides"), ps)
         pad = str(p.get("padding", "valid"))
-        if ps <= 0 or st <= 0:
-            errors.append("MaxPooling1D pool_size and strides must be > 0.")
+        if st is None or st <= 0:
+            errors.append("MaxPooling1D strides must be a positive integer.")
+            return None, False, 0, 0, errors, warnings
+        if pad not in ("valid", "same"):
+            errors.append(f"Invalid padding {pad!r}.")
             return None, False, 0, 0, errors, warnings
         out_steps = _conv_out_dim(in_shape[0], ps, st, 1, pad)
         if out_steps <= 0:
@@ -323,11 +365,13 @@ def infer_node(
         if not isinstance(raw_target, list) or not raw_target:
             errors.append("Reshape target_shape must be a non-empty list of integers.")
             return None, False, 0, 0, errors, warnings
-        try:
-            target = [int(x) for x in raw_target]
-        except (TypeError, ValueError):
-            errors.append("Reshape target_shape elements must be integers.")
-            return None, False, 0, 0, errors, warnings
+        target: list[int] = []
+        for x in raw_target:
+            xi = _as_int(x, 0)
+            if xi is None:
+                errors.append("Reshape target_shape elements must be integers.")
+                return None, False, 0, 0, errors, warnings
+            target.append(xi)
         neg_count = sum(1 for x in target if x == -1)
         if neg_count > 1 or any(x == 0 or x < -1 for x in target):
             errors.append("Reshape target_shape may contain positive dims and at most one -1.")
@@ -348,9 +392,9 @@ def infer_node(
         return resolved_shape, False, 0, 0, errors, warnings
 
     if ntype == "Dropout":
-        rate = float(p.get("rate", 0.3))
-        if rate < 0.0 or rate >= 1.0:
-            errors.append("Dropout rate must be in [0.0, 1.0).")
+        rate = _as_float(p.get("rate"), 0.3)
+        if rate is None or rate < 0.0 or rate >= 1.0:
+            errors.append("Dropout rate must be a finite number in [0.0, 1.0).")
         return in_shape, False, 0, 0, errors, warnings
 
     if ntype == "BatchNormalization":
@@ -371,9 +415,9 @@ def infer_node(
         return in_shape, False, 0, 0, errors, warnings
 
     if ntype == "LeakyReLU":
-        slope = float(p.get("negative_slope", 0.2))
-        if slope < 0.0:
-            errors.append("LeakyReLU negative_slope must be >= 0.")
+        slope = _as_float(p.get("negative_slope"), 0.2)
+        if slope is None or slope < 0.0:
+            errors.append("LeakyReLU negative_slope must be a finite number >= 0.")
         return in_shape, False, 0, 0, errors, warnings
 
     if ntype == "Embedding":
@@ -387,9 +431,13 @@ def infer_node(
         if raw_in_dim == "auto" or raw_in_dim is None:
             in_dim = meta.vocab_size if meta and meta.vocab_size >= 2 else 20000
         else:
-            in_dim = int(raw_in_dim)
-        out_dim = int(p.get("output_dim", 64))
-        if in_dim < 2 or out_dim < 1:
+            parsed_in = _as_int(raw_in_dim, 0)
+            if parsed_in is None:
+                errors.append("Embedding input_dim must be 'auto' or an integer >= 2.")
+                return None, False, 0, 0, errors, warnings
+            in_dim = parsed_in
+        out_dim = _as_int(p.get("output_dim"), 64)
+        if out_dim is None or in_dim < 2 or out_dim < 1:
             errors.append("Embedding input_dim must be >= 2 and output_dim >= 1.")
             return None, False, 0, 0, errors, warnings
         params = in_dim * out_dim
@@ -399,10 +447,10 @@ def infer_node(
         if len(in_shape) != 2:
             errors.append(f"{ntype} expects 2D sequence input (steps, features), got {list(in_shape)}.")
             return None, False, 0, 0, errors, warnings
-        units = int(p.get("units", 64))
+        units = _as_int(p.get("units"), 64)
         ret_seq = bool(p.get("return_sequences", False))
-        if units <= 0:
-            errors.append(f"{ntype} units must be > 0.")
+        if units is None or units <= 0:
+            errors.append(f"{ntype} units must be a positive integer.")
             return None, False, 0, 0, errors, warnings
         in_f = in_shape[1]
         cell = ntype.lower() if ntype in ("LSTM", "GRU") else str(p.get("cell", "lstm")).lower()
@@ -440,8 +488,8 @@ def infer_node(
             warnings.append("Concatenate normally merges 2 or more branches.")
         if any(tok for tok in in_is_tokens):
             errors.append("Cannot Concatenate integer token sequences directly.")
-        axis = int(p.get("axis", -1))
-        if axis != -1:
+        axis = _as_int(p.get("axis"), -1)
+        if axis is None or axis != -1:
             errors.append("Only Concatenate(axis=-1) is supported across frameworks.")
         ref = in_shapes[0]
         assert ref is not None
@@ -464,10 +512,31 @@ def infer_node(
                 f"Output expects a 1D vector input, got {list(in_shape)}. Insert Flatten or GlobalAveragePooling before Output."
             )
             return None, False, 0, 0, errors, warnings
+        raw_units = p.get("units", "auto")
+        if raw_units != "auto" and raw_units is not None:
+            parsed_units = _as_int(raw_units, 0)
+            if parsed_units is None or parsed_units <= 0:
+                errors.append("Output units must be 'auto' or a positive integer.")
+                return None, False, 0, 0, errors, warnings
         units = resolved_auto["output_units"]
         if units <= 0:
             errors.append("Output units must be > 0.")
             return None, False, 0, 0, errors, warnings
+        if meta is not None:
+            expected_units = (
+                1
+                if meta.task == "binary"
+                else (meta.num_classes if meta.task == "multiclass" else meta.n_targets)
+            )
+            if expected_units >= 1 and units != expected_units:
+                errors.append(
+                    f"Output units ({units}) do not match dataset target size ({expected_units} for {meta.task})."
+                )
+            out_act = resolved_auto["output_activation"]
+            if meta.task == "regression" and out_act in ("softmax", "sigmoid"):
+                errors.append(
+                    f"Output activation {out_act!r} is incompatible with regression; use 'linear'."
+                )
         use_bias = bool(p.get("use_bias", True))
         params = in_shape[0] * units + (units if use_bias else 0)
         return (units,), False, params, params, errors, warnings
@@ -484,6 +553,7 @@ def validate_trainer_params(
     framework: str,
     resolved_auto: dict[str, Any],
     capabilities: dict[str, Any] | None,
+    has_batch_norm: bool = False,
 ) -> tuple[list[str], list[str]]:
     from .exports import is_valid_export_spec
 
@@ -502,22 +572,54 @@ def validate_trainer_params(
     opt_id = str(trainer_params.get("optimizer", "adam"))
     _check_choice_framework(OPTIMIZER_BY_ID, opt_id, "optimizer", framework, errors)
 
-    lr = float(trainer_params.get("learning_rate", 0.001))
-    if lr <= 0:
-        errors.append("learning_rate must be > 0.")
+    lr = _as_float(trainer_params.get("learning_rate"), 0.001)
+    if lr is None or lr <= 0:
+        errors.append("learning_rate must be a finite number > 0.")
 
     loss_id = resolved_auto["loss"]
     _check_choice_framework(LOSS_BY_ID, loss_id, "loss", framework, errors)
 
+    # Objective task / output / loss / activation compatibility checks
+    task = resolved_auto.get("task")
+    out_units = resolved_auto.get("output_units", 0)
+    out_act = resolved_auto.get("output_activation", "auto")
+    if task == "regression" and "crossentropy" in loss_id:
+        errors.append(f"Crossentropy loss {loss_id!r} cannot be used for regression.")
+    if loss_id == "binary_crossentropy":
+        if out_units != 1:
+            errors.append(f"Loss 'binary_crossentropy' requires Output units=1, got {out_units}.")
+        if out_act == "softmax":
+            errors.append("Loss 'binary_crossentropy' is incompatible with Output activation 'softmax'.")
+    if loss_id in ("sparse_categorical_crossentropy", "categorical_crossentropy"):
+        if out_units < 2:
+            errors.append(f"Loss {loss_id!r} requires Output units >= 2, got {out_units}.")
+        if out_act == "sigmoid":
+            errors.append(f"Loss {loss_id!r} is incompatible with Output activation 'sigmoid'; use 'softmax'.")
+    if out_act == "linear" and loss_id in (
+        "binary_crossentropy",
+        "sparse_categorical_crossentropy",
+        "categorical_crossentropy",
+        "kl_divergence",
+    ):
+        errors.append(
+            f"Output activation 'linear' is incompatible with loss {loss_id!r}; use 'sigmoid' or 'softmax'."
+        )
+
     for m in resolved_auto["metrics"]:
         _check_choice_framework(METRIC_BY_ID, m, "metric", framework, errors)
 
-    epochs = int(trainer_params.get("epochs", 10))
-    batch_size = int(trainer_params.get("batch_size", 32))
-    if epochs < 1:
-        errors.append("epochs must be >= 1.")
-    if batch_size < 1:
-        errors.append("batch_size must be >= 1.")
+    epochs = _as_int(trainer_params.get("epochs"), 10)
+    batch_size = _as_int(trainer_params.get("batch_size"), 32)
+    if epochs is None or epochs < 1:
+        errors.append("epochs must be an integer >= 1.")
+    elif epochs > 500:
+        errors.append("epochs must be <= 500.")
+    if batch_size is None or batch_size < 1:
+        errors.append("batch_size must be an integer >= 1.")
+    elif batch_size > 4096:
+        errors.append("batch_size must be <= 4096.")
+    elif has_batch_norm and batch_size < 2:
+        errors.append("batch_size must be >= 2 when the model contains BatchNormalization.")
 
     exports = trainer_params.get("exports", [])
     if not isinstance(exports, list):

@@ -28,6 +28,13 @@ def detect_tensorflow() -> dict[str, Any]:
             "savedmodel": ["none"],
             "tflite": ["none", "dynamic", "float16", "int8"],
         }
+        has_litert = False
+        try:
+            import ai_edge_litert.interpreter  # noqa: F401
+
+            has_litert = True
+        except Exception:
+            pass
         try:
             import tf2onnx  # noqa: F401
             import onnx  # noqa: F401
@@ -55,6 +62,7 @@ def detect_tensorflow() -> dict[str, Any]:
             "version": f"TF {tf.__version__} / Keras {keras.__version__}",
             "gpus": gpus,
             "formats": formats,
+            "tflite_eval": has_litert,
             "error": None,
         }
     except Exception as exc:

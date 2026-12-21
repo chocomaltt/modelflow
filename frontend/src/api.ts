@@ -39,19 +39,56 @@ export function saveSettings(s: AppSettings): void {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(s))
 }
 
-function keyHeaders(): Record<string, string> {
+function kaggleHeaders(): Record<string, string> {
   const s = loadSettings()
   const h: Record<string, string> = {}
   if (s.kaggleUsername) h['X-Kaggle-Username'] = s.kaggleUsername
   if (s.kaggleKey) h['X-Kaggle-Key'] = s.kaggleKey
-  if (s.geminiKey) h['X-Gemini-Key'] = s.geminiKey
   return h
 }
 
+function geminiHeaders(): Record<string, string> {
+  const s = loadSettings()
+  return s.geminiKey ? { 'X-Gemini-Key': s.geminiKey } : {}
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+function formatErrorDetail(detail: unknown): string {
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object') {
+    const d = detail as {
+      global_errors?: unknown
+      nodes?: Record<string, { errors?: unknown }>
+    }
+    const msgs: string[] = []
+    if (Array.isArray(d.global_errors)) {
+      for (const e of d.global_errors) {
+        if (typeof e === 'string' && e) msgs.push(e)
+      }
+    }
+    if (d.nodes && typeof d.nodes === 'object') {
+      for (const [nodeId, nv] of Object.entries(d.nodes)) {
+        if (nv && Array.isArray(nv.errors)) {
+          for (const e of nv.errors) {
+            if (typeof e === 'string' && e) msgs.push(`${nodeId}: ${e}`)
+          }
+        }
+      }
+    }
+    if (msgs.length > 0) return msgs.join(' · ')
+    return JSON.stringify(detail)
+  }
+  return ''
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
   const headers: Record<string, string> = {
-    ...keyHeaders(),
     ...((init?.headers as Record<string, string>) || {}),
+  }
+  if (MUTATING_METHODS.has(method)) {
+    headers['X-ModelFlow-CSRF'] = '1'
   }
   if (init?.body && !(init.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json'
@@ -61,11 +98,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `${resp.status} ${resp.statusText}`
     try {
       const data = await resp.json()
-      if (typeof data.detail === 'string') {
-        detail = data.detail
-      } else if (data.detail) {
-        detail = JSON.stringify(data.detail)
-      }
+      const formatted = formatErrorDetail(data.detail)
+      if (formatted) detail = formatted
     } catch {
       // ignore non-json error body
     }
@@ -113,6 +147,7 @@ export const api = {
   suggestLlm: (graph: MFGraph) =>
     request<{ advice_markdown: string; fixes: FixOp[] }>('/api/suggest/llm', {
       method: 'POST',
+      headers: geminiHeaders(),
       body: JSON.stringify(graph),
     }),
 
@@ -159,6 +194,7 @@ export const api = {
   loadKaggle: (slug: string) =>
     request<DatasetInfo>('/api/datasets/kaggle', {
       method: 'POST',
+      headers: kaggleHeaders(),
       body: JSON.stringify({ slug }),
     }),
 
@@ -195,14 +231,16 @@ export const api = {
     `/api/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(filename)}`,
 }
 
+const NON_RETRYABLE_WS_CODES = new Set([4403, 4404])
+
 export function subscribeJob(
   jobId: string,
   onEvent: (ev: JobEvent) => void,
-  onClose?: () => void,
+  onClose?: (code?: number) => void,
 ): () => void {
   let closed = false
   let ws: WebSocket | null = null
-  let timer: number | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0
 
   const connect = () => {
@@ -221,16 +259,17 @@ export function subscribeJob(
         // ignore malformed event
       }
     }
-    ws.onclose = () => {
-      if (closed) {
-        onClose?.()
+    ws.onclose = (ev) => {
+      if (closed || NON_RETRYABLE_WS_CODES.has(ev.code)) {
+        closed = true
+        onClose?.(ev.code)
         return
       }
       attempt += 1
       if (attempt <= 5) {
-        timer = window.setTimeout(connect, Math.min(4000, 400 * attempt))
+        timer = globalThis.setTimeout(connect, Math.min(4000, 400 * attempt))
       } else {
-        onClose?.()
+        onClose?.(ev.code)
       }
     }
     ws.onerror = () => {
@@ -241,7 +280,7 @@ export function subscribeJob(
   connect()
   return () => {
     closed = true
-    if (timer !== null) window.clearTimeout(timer)
+    if (timer !== null) globalThis.clearTimeout(timer)
     ws?.close()
   }
 }

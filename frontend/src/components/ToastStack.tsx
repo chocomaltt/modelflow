@@ -21,10 +21,17 @@ export function ToastStack() {
         return (
           <div
             key={t.id}
+            role={t.kind === 'error' ? 'alert' : 'status'}
+            aria-live={t.kind === 'error' ? 'assertive' : 'polite'}
             className={`pointer-events-auto flex max-w-md items-start gap-2 rounded-xl border px-3 py-2 text-xs shadow-xl backdrop-blur ${cls}`}
           >
             <span className="flex-1 leading-snug">{t.text}</span>
-            <button type="button" onClick={() => dismiss(t.id)} className="opacity-60 hover:opacity-100">
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => dismiss(t.id)}
+              className="opacity-60 hover:opacity-100"
+            >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>

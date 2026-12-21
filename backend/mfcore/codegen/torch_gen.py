@@ -29,6 +29,14 @@ def _var(nid: str) -> str:
     return f"x_{clean}"
 
 
+def _pair(val: Any, default: tuple[int, int]) -> tuple[int, int]:
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        return (val, val)
+    return (int(val[0]), int(val[1]))
+
+
 def generate_torch_model_def(
     graph: Graph,
     meta: DatasetMeta,
@@ -93,9 +101,9 @@ def generate_torch_model_def(
             )
             fwd_lines.append(f"        {v} = self.{attr}({inc_vars[0]})")
         elif ntype == "Conv2D":
-            ks = tuple(int(x) for x in p.get("kernel_size", [3, 3]))
-            st = tuple(int(x) for x in p.get("strides", [1, 1]))
-            dl = tuple(int(x) for x in p.get("dilation_rate", [1, 1]))
+            ks = _pair(p.get("kernel_size"), (3, 3))
+            st = _pair(p.get("strides"), (1, 1))
+            dl = _pair(p.get("dilation_rate"), (1, 1))
             init_lines.append(
                 f"        self.{attr} = ChannelsLastConv2d("
                 f"in_channels={in_last}, filters={int(p.get('filters', 32))}, "
@@ -109,16 +117,18 @@ def generate_torch_model_def(
             )
             fwd_lines.append(f"        {v} = self.{attr}({inc_vars[0]})")
         elif ntype == "MaxPooling1D":
+            ps_1d = int(p.get("pool_size", 2))
+            st_1d = int(p.get("strides", ps_1d)) if p.get("strides") is not None else ps_1d
             init_lines.append(
                 f"        self.{attr} = ChannelsLastMaxPool1d("
-                f"pool_size={int(p.get('pool_size', 2))}, "
-                f"strides={int(p.get('strides', 2))}, "
+                f"pool_size={ps_1d}, "
+                f"strides={st_1d}, "
                 f"padding={str(p.get('padding', 'valid'))!r})"
             )
             fwd_lines.append(f"        {v} = self.{attr}({inc_vars[0]})")
         elif ntype == "MaxPooling2D":
-            ps = tuple(int(x) for x in p.get("pool_size", [2, 2]))
-            st = tuple(int(x) for x in p.get("strides", [2, 2]))
+            ps = _pair(p.get("pool_size"), (2, 2))
+            st = _pair(p.get("strides"), (2, 2))
             init_lines.append(
                 f"        self.{attr} = ChannelsLastMaxPool2d("
                 f"pool_size={ps!r}, strides={st!r}, "
@@ -126,8 +136,8 @@ def generate_torch_model_def(
             )
             fwd_lines.append(f"        {v} = self.{attr}({inc_vars[0]})")
         elif ntype == "AveragePooling2D":
-            ps = tuple(int(x) for x in p.get("pool_size", [2, 2]))
-            st = tuple(int(x) for x in p.get("strides", [2, 2]))
+            ps = _pair(p.get("pool_size"), (2, 2))
+            st = _pair(p.get("strides"), (2, 2))
             init_lines.append(
                 f"        self.{attr} = ChannelsLastAvgPool2d("
                 f"pool_size={ps!r}, strides={st!r}, "
@@ -292,6 +302,7 @@ def generate_torch_train_py(
 
     return f'''from __future__ import annotations
 
+import argparse
 import copy
 import json
 import random
@@ -307,7 +318,7 @@ from model_def import build_model
 
 def make_optimizer(model: nn.Module):
     lr = {lr!r}
-    params = {json.dumps(opt_params)}
+    params = {opt_params!r}
     opt = {opt_id!r}
     if opt == "sgd":
         return torch.optim.SGD(
@@ -408,8 +419,15 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     here = Path(__file__).resolve().parent
-    meta = json.loads((here / "meta.json").read_text()) if (here / "meta.json").exists() else {json.dumps(meta.model_dump())}
-    data = np.load(here / "dataset.npz")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset", type=Path, default=here / "dataset.npz", help="Path to prepared dataset.npz")
+    args = parser.parse_args()
+    if not args.dataset.exists():
+        raise FileNotFoundError(
+            f"Dataset file not found at {{args.dataset}}. Place dataset.npz beside train.py or pass --dataset <path>."
+        )
+    meta = json.loads((here / "meta.json").read_text()) if (here / "meta.json").exists() else {meta.model_dump()!r}
+    data = np.load(args.dataset)
     x_train = data["x_train"]
     y_train = data["y_train"]
     x_val = data["x_val"]
@@ -432,7 +450,7 @@ def main():
     model = build_model().to(device)
     optimizer = make_optimizer(model)
     use_amp = bool({mixed!r}) and device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
 
     loss_name = {loss!r}
     task = meta.get("task", "multiclass")
@@ -452,10 +470,14 @@ def main():
                 loss_val = compute_loss(model, xb, yb, loss_name, task, num_classes)
                 reg = compute_regularization_loss(model)
                 total = loss_val + reg
-            scaler.scale(total).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss += float(loss_val.detach().item()) * xb.shape[0]
+            if scaler is not None:
+                scaler.scale(total).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                total.backward()
+                optimizer.step()
+            train_loss += float(total.detach().item()) * xb.shape[0]
         train_loss /= len(train_loader.dataset)
 
         model.eval()
@@ -464,7 +486,8 @@ def main():
             for xb, yb in val_loader:
                 xb, yb = xb.to(device), yb.to(device)
                 lv = compute_loss(model, xb, yb, loss_name, task, num_classes)
-                val_loss += float(lv.item()) * xb.shape[0]
+                reg = compute_regularization_loss(model)
+                val_loss += float((lv + reg).item()) * xb.shape[0]
         val_loss /= len(val_loader.dataset)
         print(f"Epoch {{epoch}}/{epochs!r} - loss: {{train_loss:.4f}} - val_loss: {{val_loss:.4f}}")
 

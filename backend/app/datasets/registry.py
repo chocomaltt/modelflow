@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -9,15 +10,21 @@ from typing import Any
 
 from ..config import DATASETS_DIR
 
+DATASET_ID_RE = re.compile(r"^ds_[a-f0-9]{8}$")
+
 
 def new_dataset_id() -> str:
     return f"ds_{uuid.uuid4().hex[:8]}"
 
 
 def dataset_dir(ds_id: str) -> Path:
-    if not ds_id or "/" in ds_id or "\\" in ds_id or ".." in ds_id:
+    if not isinstance(ds_id, str) or not DATASET_ID_RE.match(ds_id):
         raise ValueError(f"Invalid dataset id {ds_id!r}")
-    return DATASETS_DIR / ds_id
+    root = DATASETS_DIR.resolve()
+    target = (root / ds_id).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError(f"Invalid dataset id {ds_id!r}")
+    return target
 
 
 def create_dataset_dir(name: str, source: str, ds_id: str | None = None) -> tuple[str, Path]:

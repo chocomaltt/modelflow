@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -27,6 +28,8 @@ async def create_job(graph: Graph, request: Request) -> dict[str, Any]:
         return {"job_id": rec.id, "status": rec.status, "framework": rec.framework}
     except ValidationFailedError as exc:
         raise HTTPException(status_code=400, detail=exc.result.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/api/jobs")
@@ -89,6 +92,16 @@ async def download_job_file(job_id: str, filename: str, request: Request) -> Fil
 
 @router.websocket("/ws/jobs/{job_id}")
 async def job_ws(websocket: WebSocket, job_id: str) -> None:
+    origin = websocket.headers.get("origin")
+    if origin:
+        allowed_hosts = {h.strip("[]").lower() for h in getattr(websocket.app.state, "allowed_hosts", ["127.0.0.1", "localhost", "::1"])}
+        allowed_hosts.update({"127.0.0.1", "localhost", "::1"})
+        parsed = urlparse(origin)
+        origin_host = (parsed.hostname or "").strip("[]").lower()
+        if not origin_host or origin_host not in allowed_hosts:
+            await websocket.close(code=4403)
+            return
+
     jm = websocket.app.state.job_manager
     try:
         snapshot, queue = jm.subscribe(job_id)

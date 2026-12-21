@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { api, loadSettings, saveSettings, subscribeJob } from './api'
-import { defaultParamsFromCatalog, makeDefaultGraph } from './graphAdapter'
+import { defaultParamsFromCatalog, makeDefaultGraph, validateProjectGraph } from './graphAdapter'
 import type {
   AppSettings,
   BuiltinDatasetItem,
@@ -31,8 +31,11 @@ function loadInitialProject(): { name: string; graph: MFGraph } {
     const raw = localStorage.getItem(PROJECT_KEY)
     if (raw) {
       const p = JSON.parse(raw)
-      if (p && typeof p.name === 'string' && p.graph && Array.isArray(p.graph.nodes)) {
-        return p
+      if (p && typeof p.name === 'string') {
+        const checked = validateProjectGraph(p.graph)
+        if (checked.ok) {
+          return { name: p.name, graph: checked.graph }
+        }
       }
     }
   } catch {
@@ -53,8 +56,23 @@ function cloneGraph(g: MFGraph): MFGraph {
   return structuredClone(g)
 }
 
-let validateTimer: number | null = null
+const TERMINAL_JOB_STATUSES = new Set(['done', 'stopped', 'error'])
+
+export function exportKey(format: string, quantization: string): string {
+  return `${format}::${quantization}`
+}
+
+let validateTimer: ReturnType<typeof setTimeout> | null = null
 let unsubscribeWs: (() => void) | null = null
+let subscribedJobId: string | null = null
+
+function closeJobWs(): void {
+  if (unsubscribeWs) {
+    unsubscribeWs()
+    unsubscribeWs = null
+  }
+  subscribedJobId = null
+}
 
 export interface ModelFlowState {
   projectName: string
@@ -89,8 +107,9 @@ export interface ModelFlowState {
   jobEpochs: EpochRecord[]
   jobLogs: string[]
   jobExports: ExportResult[]
+  pendingExports: string[]
   jobConfusion: ConfusionMatrix | null
-  jobMetrics: Record<string, number> | null
+  jobMetrics: Record<string, number | null> | null
   jobCode: { train_py: string | null; model_def_py: string | null }
   jobError: string | null
 
@@ -107,6 +126,7 @@ export interface ModelFlowState {
   redo: () => void
   selectNode: (id: string | null) => void
   addNode: (type: string, x: number, y: number) => void
+  insertNodeOnEdge: (edgeId: string, layerType: string) => void
   updateNodeParams: (id: string, patch: Record<string, unknown>, pushUndo?: boolean) => void
   switchFramework: (fw: FrameworkName) => void
   removeNode: (id: string) => void
@@ -167,6 +187,7 @@ export const useStore = create<ModelFlowState>((set, get) => ({
   jobEpochs: [],
   jobLogs: [],
   jobExports: [],
+  pendingExports: [],
   jobConfusion: null,
   jobMetrics: null,
   jobCode: { train_py: null, model_def_py: null },
@@ -314,6 +335,75 @@ export const useStore = create<ModelFlowState>((set, get) => ({
     get().selectNode(id)
   },
 
+  insertNodeOnEdge: (edgeId, layerType) => {
+    const { catalog, graph } = get()
+    if (layerType === 'Dataset' || layerType === 'Output' || layerType === 'Trainer') {
+      get().pushToast('warning', `Cannot insert ${layerType} between existing nodes.`)
+      return
+    }
+    const edge = graph.edges.find((e) => e.id === edgeId)
+    if (!edge) return
+    const src = graph.nodes.find((n) => n.id === edge.source)
+    const tgt = graph.nodes.find((n) => n.id === edge.target)
+    if (!src || !tgt) return
+    if (tgt.type === 'Trainer') {
+      get().pushToast('warning', 'Cannot insert a layer between Output and Trainer; insert before Output instead.')
+      return
+    }
+
+    const trainer = graph.nodes.find((n) => n.type === 'Trainer')
+    const framework = (trainer?.params.framework as FrameworkName) ?? 'tensorflow'
+    const spec = catalog?.layers.find((l) => l.type === layerType)
+    if (spec && !spec.frameworks.includes(framework)) {
+      get().pushToast('warning', `${layerType} is not supported in ${framework}.`)
+      return
+    }
+
+    const newId = `n_${Math.random().toString(36).slice(2, 8)}`
+    const gap = tgt.position.x - src.position.x
+    const needShift = gap < 460
+    const shiftX = needShift ? 260 : 0
+    const newX = needShift ? src.position.x + 260 : (src.position.x + tgt.position.x) / 2
+    const newY = (src.position.y + tgt.position.y) / 2
+
+    // Shift downstream nodes right only when the gap is too tight to avoid overlap
+    const downstream = new Set<string>()
+    if (shiftX > 0) {
+      const adj = new Map<string, string[]>()
+      for (const e of graph.edges) {
+        const arr = adj.get(e.source) ?? []
+        arr.push(e.target)
+        adj.set(e.source, arr)
+      }
+      const stack = [tgt.id]
+      while (stack.length > 0) {
+        const curr = stack.pop()!
+        if (downstream.has(curr)) continue
+        downstream.add(curr)
+        for (const nxt of adj.get(curr) ?? []) stack.push(nxt)
+      }
+    }
+
+    const shiftedNodes = graph.nodes.map((n) =>
+      downstream.has(n.id)
+        ? { ...n, position: { x: n.position.x + shiftX, y: n.position.y } }
+        : n,
+    )
+    const newNode: MFNode = {
+      id: newId,
+      type: layerType,
+      position: { x: newX, y: newY },
+      params: defaultParamsFromCatalog(spec),
+    }
+
+    const e1 = { id: `e_${Math.random().toString(36).slice(2, 8)}`, source: edge.source, target: newId }
+    const e2 = { id: `e_${Math.random().toString(36).slice(2, 8)}`, source: newId, target: edge.target }
+    const nextEdges = graph.edges.flatMap((e) => (e.id === edgeId ? [e1, e2] : [e]))
+
+    get().setGraph({ ...graph, nodes: [...shiftedNodes, newNode], edges: nextEdges }, true)
+    get().selectNode(newId)
+  },
+
   updateNodeParams: (id, patch, pushUndo = true) => {
     const { graph } = get()
     const nextNodes = graph.nodes.map((n) =>
@@ -380,8 +470,8 @@ export const useStore = create<ModelFlowState>((set, get) => ({
   },
 
   scheduleValidate: () => {
-    if (validateTimer !== null) window.clearTimeout(validateTimer)
-    validateTimer = window.setTimeout(() => {
+    if (validateTimer !== null) globalThis.clearTimeout(validateTimer)
+    validateTimer = globalThis.setTimeout(() => {
       get().runValidateAndSuggest()
     }, 300)
   },
@@ -457,16 +547,15 @@ export const useStore = create<ModelFlowState>((set, get) => ({
 
   startTraining: async () => {
     const { graph } = get()
-    if (unsubscribeWs) {
-      unsubscribeWs()
-      unsubscribeWs = null
-    }
+    closeJobWs()
     set({
       drawerOpen: true,
       drawerTab: 'charts',
+      activeJobId: null,
       jobEpochs: [],
       jobLogs: [],
       jobExports: [],
+      pendingExports: [],
       jobConfusion: null,
       jobMetrics: null,
       jobCode: { train_py: null, model_def_py: null },
@@ -476,57 +565,11 @@ export const useStore = create<ModelFlowState>((set, get) => ({
     try {
       const { job_id, status, framework } = await api.createJob(graph)
       set({ activeJobId: job_id, jobStatus: status, jobFramework: framework })
-
-      unsubscribeWs = subscribeJob(job_id, (ev) => {
-        if (ev.type === 'status') {
-          set((s) => ({
-            jobStatus: ev.status ?? s.jobStatus,
-            jobLogs: ev.message ? [...s.jobLogs, `[status] ${ev.message}`] : s.jobLogs,
-          }))
-        } else if (ev.type === 'log' && ev.message) {
-          set((s) => ({ jobLogs: [...s.jobLogs.slice(-400), ev.message!] }))
-        } else if (ev.type === 'epoch' && ev.epoch !== undefined && ev.logs) {
-          set((s) => {
-            const exists = s.jobEpochs.some((e) => e.epoch === ev.epoch)
-            const next = exists
-              ? s.jobEpochs.map((e) => (e.epoch === ev.epoch ? { epoch: ev.epoch!, logs: ev.logs! } : e))
-              : [...s.jobEpochs, { epoch: ev.epoch!, logs: ev.logs! }]
-            return { jobEpochs: next }
-          })
-        } else if (ev.type === 'export' && ev.result) {
-          set((s) => {
-            const filtered = s.jobExports.filter(
-              (r) => !(r.format === ev.result!.format && r.quantization === ev.result!.quantization),
-            )
-            return { jobExports: [...filtered, ev.result!] }
-          })
-        } else if (ev.type === 'error') {
-          set((s) => ({
-            jobStatus: 'error',
-            jobError: ev.message ?? 'Training error',
-            jobLogs: [...s.jobLogs, `[ERROR] ${ev.message ?? 'Training error'}`],
-          }))
-          get().pushToast('error', ev.message ?? 'Training failed')
-        } else if (ev.type === 'done') {
-          api
-            .getJob(job_id)
-            .then((det) => {
-              set({
-                jobStatus: det.status,
-                jobExports: det.exports || [],
-                jobConfusion: det.eval?.confusion_matrix ?? null,
-                jobMetrics: det.eval?.metrics ?? null,
-                jobCode: det.code || { train_py: null, model_def_py: null },
-                jobEpochs: det.history?.epochs?.length ? det.history.epochs : get().jobEpochs,
-              })
-            })
-            .catch(() => {})
-        }
-      })
+      attachJobSubscription(job_id, get, set)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       set({ jobStatus: 'error', jobError: msg })
-      get().pushToast('error', `Cannot start training: ${msg.slice(0, 180)}`)
+      get().pushToast('error', `Cannot start training: ${msg}`)
     }
   },
 
@@ -544,11 +587,21 @@ export const useStore = create<ModelFlowState>((set, get) => ({
   requestAdditionalExport: async (spec) => {
     const id = get().activeJobId
     if (!id) return
+    const key = exportKey(spec.format, spec.quantization)
+    if (get().pendingExports.includes(key)) return
+    set((s) => ({ pendingExports: [...s.pendingExports, key] }))
+    if (subscribedJobId !== id) {
+      attachJobSubscription(id, get, set)
+    }
     try {
       await api.exportJob(id, spec)
       get().pushToast('info', `Queued export: ${spec.format} (${spec.quantization})`)
     } catch (err) {
+      set((s) => ({ pendingExports: s.pendingExports.filter((k) => k !== key) }))
       get().pushToast('error', `Export failed: ${err instanceof Error ? err.message : String(err)}`)
+      if (TERMINAL_JOB_STATUSES.has(get().jobStatus ?? '') && get().pendingExports.length === 0) {
+        closeJobWs()
+      }
     }
   },
 
@@ -564,11 +617,118 @@ export const useStore = create<ModelFlowState>((set, get) => ({
   pushToast: (kind, text) => {
     const id = Math.random().toString(36).slice(2, 9)
     set((s) => ({ toasts: [...s.toasts.slice(-4), { id, kind, text }] }))
-    window.setTimeout(() => {
-      get().dismissToast(id)
-    }, 5000)
+    if (kind !== 'error') {
+      globalThis.setTimeout(() => {
+        get().dismissToast(id)
+      }, 5000)
+    }
   },
   dismissToast: (id) => {
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }))
   },
 }))
+
+type StoreGet = () => ModelFlowState
+type StoreSet = (
+  partial: Partial<ModelFlowState> | ((state: ModelFlowState) => Partial<ModelFlowState>),
+) => void
+
+export function handleJobEvent(
+  jobId: string,
+  ev: import('./types').JobEvent,
+  get: StoreGet,
+  set: StoreSet,
+): void {
+  if (get().activeJobId !== jobId) return
+
+  if (ev.type === 'status') {
+    const nextStatus = ev.status ?? get().jobStatus
+    set((s) => ({
+      jobStatus: ev.status ?? s.jobStatus,
+      jobLogs: ev.message ? [...s.jobLogs.slice(-400), `[status] ${ev.message}`] : s.jobLogs,
+    }))
+    if (nextStatus === 'stopped' && get().pendingExports.length === 0) {
+      closeJobWs()
+    }
+  } else if (ev.type === 'log' && ev.message) {
+    set((s) => ({ jobLogs: [...s.jobLogs.slice(-400), ev.message!] }))
+  } else if (ev.type === 'epoch' && ev.epoch !== undefined && ev.logs) {
+    set((s) => {
+      const exists = s.jobEpochs.some((e) => e.epoch === ev.epoch)
+      const next = exists
+        ? s.jobEpochs.map((e) => (e.epoch === ev.epoch ? { epoch: ev.epoch!, logs: ev.logs! } : e))
+        : [...s.jobEpochs, { epoch: ev.epoch!, logs: ev.logs! }]
+      return { jobEpochs: next }
+    })
+  } else if (ev.type === 'export' && ev.result) {
+    const key = exportKey(ev.result.format, ev.result.quantization)
+    set((s) => {
+      const filtered = s.jobExports.filter(
+        (r) => !(r.format === ev.result!.format && r.quantization === ev.result!.quantization),
+      )
+      return {
+        jobExports: [...filtered, ev.result!],
+        pendingExports: s.pendingExports.filter((k) => k !== key),
+      }
+    })
+    if (ev.result.error) {
+      get().pushToast('error', `Export ${ev.result.format} (${ev.result.quantization}) failed: ${ev.result.error}`)
+    }
+    if (TERMINAL_JOB_STATUSES.has(get().jobStatus ?? '') && get().pendingExports.length === 0) {
+      closeJobWs()
+    }
+  } else if (ev.type === 'error') {
+    const message = ev.message ?? 'Training error'
+    if (ev.scope === 'export') {
+      set((s) => ({
+        jobLogs: [...s.jobLogs.slice(-400), `[EXPORT ERROR] ${message}`],
+      }))
+      get().pushToast('error', `Export error: ${message}`)
+    } else {
+      set((s) => ({
+        jobStatus: 'error',
+        jobError: message,
+        pendingExports: [],
+        jobLogs: [...s.jobLogs.slice(-400), `[ERROR] ${message}`],
+      }))
+      get().pushToast('error', message)
+      closeJobWs()
+    }
+  } else if (ev.type === 'done') {
+    api
+      .getJob(jobId)
+      .then((det) => {
+        if (get().activeJobId !== jobId) return
+        set({
+          jobStatus: det.status,
+          jobExports: det.exports || [],
+          jobConfusion: det.eval?.confusion_matrix ?? null,
+          jobMetrics: det.eval?.metrics ?? null,
+          jobCode: det.code || { train_py: null, model_def_py: null },
+          jobEpochs: det.history?.epochs?.length ? det.history.epochs : get().jobEpochs,
+        })
+        if (TERMINAL_JOB_STATUSES.has(det.status) && get().pendingExports.length === 0) {
+          closeJobWs()
+        }
+      })
+      .catch(() => {})
+  }
+}
+
+function attachJobSubscription(jobId: string, get: StoreGet, set: StoreSet): void {
+  closeJobWs()
+  subscribedJobId = jobId
+  unsubscribeWs = subscribeJob(
+    jobId,
+    (ev) => handleJobEvent(jobId, ev, get, set),
+    (code) => {
+      if (subscribedJobId === jobId) {
+        subscribedJobId = null
+        unsubscribeWs = null
+      }
+      if (code === 4403 && get().activeJobId === jobId) {
+        get().pushToast('error', 'WebSocket rejected (4403): non-local Origin is not allowed.')
+      }
+    },
+  )
+}

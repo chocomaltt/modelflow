@@ -125,6 +125,8 @@ export interface DatasetMeta {
   n_val: number
   feature_names: string[]
   preprocessing: Record<string, unknown>
+  truncated?: boolean
+  warnings?: string[]
 }
 
 export interface DatasetColumnProfile {
@@ -148,6 +150,8 @@ export interface DatasetProfile {
   class_counts?: Record<string, number>
   image_shape?: number[]
   has_splits?: boolean
+  truncated?: boolean
+  warnings?: string[]
 }
 
 export interface DatasetInfo {
@@ -262,19 +266,20 @@ export interface ConfusionMatrix {
 
 export interface EpochRecord {
   epoch: number
-  logs: Record<string, number>
+  logs: Record<string, number | null>
 }
 
 export interface JobEvent {
   type: 'status' | 'log' | 'batch' | 'epoch' | 'export' | 'done' | 'error' | 'ping'
+  scope?: string
   status?: string
   message?: string
   epoch?: number
   batch?: number
-  logs?: Record<string, number>
+  logs?: Record<string, number | null>
   result?: ExportResult
   summary?: {
-    metrics: Record<string, number>
+    metrics: Record<string, number | null>
     exports: ExportResult[]
   }
   traceback?: string
@@ -290,7 +295,7 @@ export interface JobSummary {
 
 export interface JobDetails extends JobSummary {
   eval?: {
-    metrics: Record<string, number>
+    metrics: Record<string, number | null>
     confusion_matrix: ConfusionMatrix | null
   } | null
   history?: {

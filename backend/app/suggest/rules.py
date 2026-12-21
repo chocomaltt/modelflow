@@ -7,6 +7,7 @@ from mfcore.catalog import LAYER_BY_TYPE, OPTIMIZER_BY_ID
 from mfcore.exports import DEFAULT_EXPORT_BY_FRAMEWORK, is_valid_export_spec
 from mfcore.graph import analyze_topology, validate_graph
 from mfcore.schemas import DatasetMeta, FixOp, Graph, Suggestion, ValidationResult
+from mfcore.shapes import _as_float, _as_int
 
 
 def analyze_suggestions(
@@ -249,8 +250,8 @@ def analyze_suggestions(
                         fix=FixOp(op="remove_node", node_id=nid),
                     )
                 )
-            rate = float(node.params.get("rate", 0.3))
-            if rate > 0.6:
+            rate = _as_float(node.params.get("rate"), 0.3)
+            if rate is not None and rate > 0.6:
                 suggestions.append(
                     Suggestion(
                         id=f"dropout_high_{nid}",
@@ -289,7 +290,7 @@ def analyze_suggestions(
         ratio = val.total_params / meta.n_train
         if ratio > 100:
             has_reg = any(
-                n.type == "Dropout" or float(n.params.get("l2", 0.0)) > 0
+                n.type == "Dropout" or ((_as_float(n.params.get("l2"), 0.0) or 0.0) > 0)
                 for n in graph.nodes
             )
             if not has_reg:
@@ -313,8 +314,8 @@ def analyze_suggestions(
     # Trainer hyperparameter & export checks
     if trainer is not None:
         opt = str(trainer.params.get("optimizer", "adam"))
-        lr = float(trainer.params.get("learning_rate", 0.001))
-        bs = int(trainer.params.get("batch_size", 32))
+        lr = _as_float(trainer.params.get("learning_rate"), 0.001)
+        bs = _as_int(trainer.params.get("batch_size"), 32)
         mixed = bool(trainer.params.get("mixed_precision", False))
 
         if opt in OPTIMIZER_BY_ID and framework not in OPTIMIZER_BY_ID[opt]["frameworks"]:
@@ -328,7 +329,7 @@ def analyze_suggestions(
                 )
             )
 
-        if opt in ("adam", "adamw", "nadam", "rmsprop") and lr > 0.01:
+        if opt in ("adam", "adamw", "nadam", "rmsprop") and lr is not None and lr > 0.01:
             suggestions.append(
                 Suggestion(
                     id="lr_high_adaptive",
@@ -338,7 +339,7 @@ def analyze_suggestions(
                     fix=FixOp(op="set_param", node_id=trainer.id, param="learning_rate", value=0.001),
                 )
             )
-        elif opt == "sgd" and (lr < 1e-4 or lr > 0.5):
+        elif opt == "sgd" and lr is not None and (lr < 1e-4 or lr > 0.5):
             suggestions.append(
                 Suggestion(
                     id="lr_sgd_range",
@@ -349,7 +350,7 @@ def analyze_suggestions(
                 )
             )
 
-        if meta is not None and meta.n_train > 0 and bs > meta.n_train:
+        if meta is not None and meta.n_train > 0 and bs is not None and bs > meta.n_train:
             suggestions.append(
                 Suggestion(
                     id="batch_size_exceeds_train",

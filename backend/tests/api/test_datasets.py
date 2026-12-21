@@ -92,7 +92,8 @@ def test_image_folder_zip_upload_and_preview():
     assert prep["meta"]["scale"] == pytest.approx(1.0 / 255.0)
 
 
-def test_url_source_local_http_server(tmp_path: Path):
+def test_url_source_local_http_server(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(safety, "_resolve_and_check_host", lambda host: None)
     srv_dir = tmp_path / "srv"
     srv_dir.mkdir()
     (srv_dir / "sample.csv").write_text("a,b,target\n1,2,0\n3,4,1\n5,6,0\n7,8,1\n9,10,0\n")
@@ -123,7 +124,8 @@ def test_safety_rejects_bad_url_zip_slip_and_oversize(tmp_path: Path, monkeypatc
     with pytest.raises(ValueError, match="zip-slip"):
         safe_extract_zip(bad_zip, tmp_path / "extract")
 
-    # Oversize download test
+    # Oversize download test (monkeypatch SSRF check only for local test HTTP server)
+    monkeypatch.setattr(safety, "_resolve_and_check_host", lambda host: None)
     srv_dir = tmp_path / "big_srv"
     srv_dir.mkdir()
     (srv_dir / "big.csv").write_bytes(b"a,b\n" + b"1,2\n" * 500)

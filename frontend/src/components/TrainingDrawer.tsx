@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronUp, Download, Package } from 'lucide-react'
+import { AlertCircle, AlertTriangle, ChevronDown, ChevronUp, Download, Loader2, Package } from 'lucide-react'
 import {
   CartesianGrid,
   Legend,
@@ -12,7 +12,11 @@ import {
 } from 'recharts'
 import { api } from '../api'
 import { formatBytes } from '../graphAdapter'
-import { useStore } from '../store'
+import { exportKey, useStore } from '../store'
+
+function formatMetric(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(4) : '—'
+}
 
 export function TrainingDrawer() {
   const open = useStore((s) => s.drawerOpen)
@@ -23,8 +27,10 @@ export function TrainingDrawer() {
   const epochs = useStore((s) => s.jobEpochs)
   const logs = useStore((s) => s.jobLogs)
   const exportsList = useStore((s) => s.jobExports)
+  const pendingExports = useStore((s) => s.pendingExports)
   const confusion = useStore((s) => s.jobConfusion)
   const metrics = useStore((s) => s.jobMetrics)
+  const jobError = useStore((s) => s.jobError)
   const code = useStore((s) => s.jobCode)
   const catalog = useStore((s) => s.catalog)
   const capabilities = useStore((s) => s.capabilities)
@@ -48,6 +54,8 @@ export function TrainingDrawer() {
         (q) => !fwCap[activeExtraFmt] || fwCap[activeExtraFmt].includes(q),
       )
     : ['none']
+  const activeExtraQuant = availQuants.includes(extraQuant) ? extraQuant : availQuants[0] ?? 'none'
+  const isExtraPending = pendingExports.includes(exportKey(activeExtraFmt, activeExtraQuant))
 
   const chartData = epochs.map((e) => ({
     epoch: e.epoch,
@@ -99,7 +107,7 @@ export function TrainingDrawer() {
           {metrics && (
             <span className="text-[11px] font-mono text-slate-300">
               {Object.entries(metrics)
-                .map(([k, v]) => `${k}: ${v.toFixed(4)}`)
+                .map(([k, v]) => `${k}: ${formatMetric(v)}`)
                 .join(' · ')}
             </span>
           )}
@@ -128,6 +136,18 @@ export function TrainingDrawer() {
 
       {open && (
         <div className="flex-1 overflow-auto p-3">
+          {jobError && status === 'error' && (
+            <div className="mb-2 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span className="break-words">{jobError}</span>
+            </div>
+          )}
+          {pendingExports.length > 0 && (
+            <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-950/20 px-2.5 py-1 text-[11px] text-sky-200">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+              <span>Pending exports: {pendingExports.map((k) => k.replace('::', ' / ')).join(', ')}</span>
+            </div>
+          )}
           {tab === 'charts' && (
             <div className="grid h-full grid-cols-1 gap-3 md:grid-cols-2">
               <div className="flex flex-col rounded-lg border border-slate-800 bg-slate-900/40 p-2">
@@ -248,7 +268,8 @@ export function TrainingDrawer() {
                       ))}
                     </select>
                     <select
-                      value={availQuants.includes(extraQuant) ? extraQuant : availQuants[0]}
+                      aria-label="Additional export quantization"
+                      value={activeExtraQuant}
                       onChange={(e) => setExtraQuant(e.target.value)}
                       className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs"
                     >
@@ -260,17 +281,22 @@ export function TrainingDrawer() {
                     </select>
                     <button
                       type="button"
-                      disabled={status !== 'done' && status !== 'stopped'}
+                      disabled={
+                        (status !== 'done' && status !== 'stopped') ||
+                        !activeExtraFmt ||
+                        isExtraPending
+                      }
                       onClick={() =>
                         requestAdditionalExport({
                           format: activeExtraFmt,
-                          quantization: availQuants.includes(extraQuant) ? extraQuant : availQuants[0],
+                          quantization: activeExtraQuant,
                           options: {},
                         })
                       }
-                      className="rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40"
                     >
-                      Export another
+                      {isExtraPending && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {isExtraPending ? 'Exporting...' : 'Export another'}
                     </button>
                   </div>
 
@@ -319,13 +345,16 @@ export function TrainingDrawer() {
                       </tr>
                     )}
                     {exportsList.map((r, i) => {
+                      const hasMetric = typeof r.metric_value === 'number' && Number.isFinite(r.metric_value)
+                      const hasBaselineMetric =
+                        typeof r.baseline_metric_value === 'number' && Number.isFinite(r.baseline_metric_value)
                       const ratio =
                         r.baseline_size_bytes > 0
                           ? ((r.size_bytes - r.baseline_size_bytes) / r.baseline_size_bytes) * 100
                           : 0
                       const delta =
-                        r.metric_value !== null && r.baseline_metric_value !== null
-                          ? r.metric_value - r.baseline_metric_value
+                        hasMetric && hasBaselineMetric
+                          ? r.metric_value! - r.baseline_metric_value!
                           : null
                       return (
                         <tr key={i} className="hover:bg-slate-900/50">
@@ -338,7 +367,7 @@ export function TrainingDrawer() {
                             {ratio === 0 ? 'baseline' : `${ratio > 0 ? '+' : ''}${ratio.toFixed(1)}%`}
                           </td>
                           <td className="px-2.5 py-1.5 text-right font-mono text-slate-200">
-                            {r.metric_value !== null ? r.metric_value.toFixed(4) : '—'}
+                            {formatMetric(r.metric_value)}
                             {delta !== null && Math.abs(delta) > 0.0001 && (
                               <span className="ml-1 text-[10px] text-slate-400">
                                 ({delta > 0 ? '+' : ''}{delta.toFixed(4)})

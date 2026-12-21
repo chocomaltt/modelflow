@@ -178,7 +178,7 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
     )
 
     use_amp = bool(tp.get("mixed_precision", False)) and device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
 
     loss_name = str(resolved["loss"])
     task = meta.get("task", "multiclass")
@@ -199,7 +199,10 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
             emit("log", message="Stop requested; halting training gracefully.")
             break
 
-        model.train()
+        if len(xt) < 2 and any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in model.modules()):
+            model.eval()
+        else:
+            model.train()
         train_loss_sum = 0.0
         train_samples = 0
         train_preds_list = []
@@ -215,12 +218,16 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
                 lv, preds = _compute_loss(model, xb, yb, loss_name, task, num_classes)
                 reg = compute_regularization_loss(model)
                 total = lv + reg
-            scaler.scale(total).backward()
-            scaler.step(optimizer)
-            scaler.update()
+            if scaler is not None:
+                scaler.scale(total).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                total.backward()
+                optimizer.step()
 
             bs = xb.shape[0]
-            train_loss_sum += float(lv.detach().item()) * bs
+            train_loss_sum += float(total.detach().item()) * bs
             train_samples += bs
             train_preds_list.append(preds.detach().float().cpu())
             train_y_list.append(yb.detach().cpu())
@@ -229,7 +236,7 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
             if now - last_batch_emit >= 0.2:
                 last_batch_emit = now
                 bm = _batch_metric(preds.detach().float(), yb, task)
-                bm["loss"] = float(lv.detach().item())
+                bm["loss"] = float(total.detach().item())
                 emit("batch", epoch=epoch, batch=b_idx, logs=bm)
 
         if train_samples == 0:
@@ -247,8 +254,9 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
             for xb, yb in val_loader:
                 xb, yb = xb.to(device), yb.to(device)
                 lv, preds = _compute_loss(model, xb, yb, loss_name, task, num_classes)
+                reg = compute_regularization_loss(model)
                 bs = xb.shape[0]
-                val_loss_sum += float(lv.item()) * bs
+                val_loss_sum += float((lv + reg).item()) * bs
                 val_samples += bs
                 val_preds_list.append(preds.float().cpu())
                 val_y_list.append(yb.cpu())

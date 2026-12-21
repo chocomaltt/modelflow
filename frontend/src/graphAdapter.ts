@@ -26,9 +26,55 @@ export function toFlowEdges(graph: MFGraph): FlowEdge[] {
     id: e.id,
     source: e.source,
     target: e.target,
+    type: 'insertable',
     animated: false,
     style: { stroke: '#64748b', strokeWidth: 2 },
   }))
+}
+
+export function findEdgeAtPoint(
+  nodes: FlowNode[],
+  edges: FlowEdge[],
+  point: { x: number; y: number },
+  threshold = 42,
+): string | null {
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  let bestId: string | null = null
+  let bestDist = threshold
+
+  for (const e of edges) {
+    const src = byId.get(e.source)
+    const tgt = byId.get(e.target)
+    if (!src || !tgt) continue
+    if (tgt.data.mfType === 'Trainer') continue
+
+    const sw = src.measured?.width ?? src.width ?? 196
+    const sh = src.measured?.height ?? src.height ?? 72
+    const th = tgt.measured?.height ?? tgt.height ?? 72
+
+    const x0 = src.position.x + sw
+    const y0 = src.position.y + sh / 2
+    const x3 = tgt.position.x
+    const y3 = tgt.position.y + th / 2
+    const cx = Math.max(40, Math.abs(x3 - x0) * 0.5)
+    const x1 = x0 + cx
+    const y1 = y0
+    const x2 = x3 - cx
+    const y2 = y3
+
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12
+      const mt = 1 - t
+      const bx = mt * mt * mt * x0 + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x3
+      const by = mt * mt * mt * y0 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y3
+      const dist = Math.hypot(point.x - bx, point.y - by)
+      if (dist <= bestDist) {
+        bestDist = dist
+        bestId = e.id
+      }
+    }
+  }
+  return bestId
 }
 
 export function fromFlow(nodes: FlowNode[], edges: FlowEdge[]): MFGraph {
@@ -44,6 +90,89 @@ export function fromFlow(nodes: FlowNode[], edges: FlowEdge[]): MFGraph {
     target: e.target,
   }))
   return { version: 1, nodes: mfNodes, edges: mfEdges }
+}
+
+export function validateProjectGraph(
+  raw: unknown,
+): { ok: true; graph: MFGraph } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Project graph must be a JSON object.' }
+  }
+  const g = raw as Record<string, unknown>
+  if (!Array.isArray(g.nodes) || !Array.isArray(g.edges)) {
+    return { ok: false, error: 'Project graph must contain "nodes" and "edges" arrays.' }
+  }
+  const nodeIds = new Set<string>()
+  const nodes: MFNode[] = []
+  for (let i = 0; i < g.nodes.length; i++) {
+    const n = g.nodes[i] as Record<string, unknown> | null
+    if (!n || typeof n !== 'object') {
+      return { ok: false, error: `Node at index ${i} is not an object.` }
+    }
+    if (typeof n.id !== 'string' || !n.id.trim()) {
+      return { ok: false, error: `Node at index ${i} is missing a valid string "id".` }
+    }
+    if (nodeIds.has(n.id)) {
+      return { ok: false, error: `Duplicate node id "${n.id}".` }
+    }
+    if (typeof n.type !== 'string' || !n.type.trim()) {
+      return { ok: false, error: `Node "${n.id}" is missing a valid string "type".` }
+    }
+    const pos = n.position as Record<string, unknown> | null
+    if (
+      !pos ||
+      typeof pos !== 'object' ||
+      typeof pos.x !== 'number' ||
+      !Number.isFinite(pos.x) ||
+      typeof pos.y !== 'number' ||
+      !Number.isFinite(pos.y)
+    ) {
+      return { ok: false, error: `Node "${n.id}" has invalid position coordinates.` }
+    }
+    const params =
+      n.params && typeof n.params === 'object' && !Array.isArray(n.params)
+        ? (n.params as Record<string, unknown>)
+        : {}
+    nodeIds.add(n.id)
+    nodes.push({
+      id: n.id,
+      type: n.type,
+      position: { x: pos.x, y: pos.y },
+      params,
+    })
+  }
+
+  const edgeIds = new Set<string>()
+  const edges: MFEdge[] = []
+  for (let i = 0; i < g.edges.length; i++) {
+    const e = g.edges[i] as Record<string, unknown> | null
+    if (!e || typeof e !== 'object') {
+      return { ok: false, error: `Edge at index ${i} is not an object.` }
+    }
+    if (typeof e.id !== 'string' || !e.id.trim()) {
+      return { ok: false, error: `Edge at index ${i} is missing a valid string "id".` }
+    }
+    if (edgeIds.has(e.id)) {
+      return { ok: false, error: `Duplicate edge id "${e.id}".` }
+    }
+    if (typeof e.source !== 'string' || !nodeIds.has(e.source)) {
+      return { ok: false, error: `Edge "${e.id}" references unknown source node "${String(e.source)}".` }
+    }
+    if (typeof e.target !== 'string' || !nodeIds.has(e.target)) {
+      return { ok: false, error: `Edge "${e.id}" references unknown target node "${String(e.target)}".` }
+    }
+    edgeIds.add(e.id)
+    edges.push({ id: e.id, source: e.source, target: e.target })
+  }
+
+  return {
+    ok: true,
+    graph: {
+      version: typeof g.version === 'number' && Number.isFinite(g.version) ? g.version : 1,
+      nodes,
+      edges,
+    },
+  }
 }
 
 export function defaultParamsFromCatalog(spec?: LayerSpec): Record<string, unknown> {

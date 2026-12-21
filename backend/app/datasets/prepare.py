@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,26 @@ def _safe_split(*arrays: np.ndarray, stratify: np.ndarray | None, val_split: flo
     return train_test_split(*arrays, test_size=val_split, random_state=seed, stratify=stratify)
 
 
+MAX_IMAGE_SIZE = 1024
+MAX_SEQ_LEN = 10_000
+MAX_VOCAB_SIZE = 200_000
+MAX_CSV_ROWS = 200_000
+
+
+def _validate_image_size(raw: Any, default: tuple[int, int] | None) -> tuple[int, int] | None:
+    if raw is None:
+        return default
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError("image_size must be a 2-element list [height, width].")
+    try:
+        h, w = int(raw[0]), int(raw[1])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("image_size elements must be integers.") from exc
+    if h < 1 or w < 1 or h > MAX_IMAGE_SIZE or w > MAX_IMAGE_SIZE:
+        raise ValueError(f"image_size dimensions must be between 1 and {MAX_IMAGE_SIZE}.")
+    return (h, w)
+
+
 def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
     d = dataset_dir(ds_id)
     raw_dir = d / "raw"
@@ -51,9 +72,14 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
     prof = profile_dataset(raw_dir, selected_csv=selected_csv)
     kind = prof["kind"]
 
-    val_split = float(config.get("val_split", 0.2))
+    try:
+        val_split = float(config.get("val_split", 0.2))
+        seed = int(config.get("seed", 42))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("val_split must be a number and seed must be an integer.") from exc
+    if not np.isfinite(val_split):
+        raise ValueError("val_split must be a finite number.")
     val_split = max(0.05, min(0.5, val_split))
-    seed = int(config.get("seed", 42))
     requested_task = str(config.get("task", "auto"))
 
     vocab_path = d / "vocab.json"
@@ -67,11 +93,11 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
         labels = hf_npz["labels"].astype(np.int64)
         class_names = list(hf_meta["class_names"])
 
-        img_size = config.get("image_size")
-        grayscale_opt = config.get("grayscale")
         orig_h, orig_w, orig_c = images.shape[1:]
-        target_h = int(img_size[0]) if img_size else orig_h
-        target_w = int(img_size[1]) if img_size else orig_w
+        img_size = _validate_image_size(config.get("image_size"), (orig_h, orig_w))
+        assert img_size is not None
+        grayscale_opt = config.get("grayscale")
+        target_h, target_w = img_size
 
         want_gray = orig_c == 1 if grayscale_opt is None else bool(grayscale_opt)
         need_convert = (target_h != orig_h or target_w != orig_w) or (want_gray and orig_c != 1) or (not want_gray and orig_c == 1)
@@ -109,8 +135,9 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
         img_info = _find_image_root(raw_dir)
         assert img_info is not None
         root, has_splits, _ = img_info
-        img_size = config.get("image_size") or [64, 64]
-        target_h, target_w = int(img_size[0]), int(img_size[1])
+        img_size = _validate_image_size(config.get("image_size"), (64, 64))
+        assert img_size is not None
+        target_h, target_w = img_size
         grayscale = bool(config.get("grayscale", False))
         mode = "L" if grayscale else "RGB"
 
@@ -126,6 +153,8 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
                             arr = arr[..., None]
                         xs.append(arr)
                         ys.append(idx)
+            if not xs:
+                raise ValueError("No readable images found in selected image folders.")
             return np.stack(xs, axis=0), np.asarray(ys, dtype=np.int64)
 
         if has_splits:
@@ -195,13 +224,20 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
         chosen_csv = prof["selected_csv"]
         csv_path = raw_dir / chosen_csv
         sep = "\t" if csv_path.suffix.lower() == ".tsv" else ","
-        df = pd.read_csv(csv_path, sep=sep, nrows=200_000)
+        df = pd.read_csv(csv_path, sep=sep, nrows=MAX_CSV_ROWS + 1)
+        csv_truncated = len(df) > MAX_CSV_ROWS
+        csv_warnings: list[str] = []
+        if csv_truncated:
+            df = df.iloc[:MAX_CSV_ROWS].copy()
+            csv_warnings.append(f"CSV exceeds {MAX_CSV_ROWS:,} rows; prepared using the first {MAX_CSV_ROWS:,} rows.")
 
         target_col = config.get("target") or prof["suggested_target"]
         if target_col not in df.columns:
             raise ValueError(f"Target column {target_col!r} not found in CSV columns {list(df.columns)}.")
 
         df = df.dropna(subset=[target_col]).reset_index(drop=True)
+        if len(df) < 2:
+            raise ValueError("Dataset must contain at least 2 valid rows after dropping missing targets.")
         task = _infer_tabular_task(df[target_col], requested_task)
 
         if task in ("binary", "multiclass"):
@@ -209,12 +245,22 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
             y_all = le.fit_transform(df[target_col].astype(str)).astype(np.int64)
             class_names = [str(c) for c in le.classes_]
             num_classes = len(class_names)
+            if task == "binary" and num_classes != 2:
+                raise ValueError(
+                    f"Task 'binary' requires exactly 2 classes in target {target_col!r}, got {num_classes}."
+                )
+            if task == "multiclass" and num_classes < 2:
+                raise ValueError(
+                    f"Task 'multiclass' requires at least 2 classes in target {target_col!r}, got {num_classes}."
+                )
             strat = y_all
         else:
             y_all = pd.to_numeric(df[target_col], errors="coerce").to_numpy(dtype=np.float32)
-            valid_mask = ~np.isnan(y_all)
+            valid_mask = np.isfinite(y_all)
             df = df.loc[valid_mask].reset_index(drop=True)
             y_all = y_all[valid_mask]
+            if len(y_all) < 2:
+                raise ValueError("Regression target must contain at least 2 finite numeric rows.")
             class_names = []
             num_classes = 0
             strat = None
@@ -228,8 +274,15 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
             texts = df[text_col].fillna("").astype(str).tolist()
             idx_all = np.arange(len(texts))
             tr_idx, val_idx = _safe_split(idx_all, stratify=strat, val_split=val_split, seed=seed)
-            vocab_size = int(config.get("vocab_size", 20000))
-            max_len = int(config.get("max_len", 200))
+            try:
+                vocab_size = int(config.get("vocab_size", 20000))
+                max_len = int(config.get("max_len", 200))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("vocab_size and max_len must be integers.") from exc
+            if vocab_size < 2 or vocab_size > MAX_VOCAB_SIZE:
+                raise ValueError(f"vocab_size must be between 2 and {MAX_VOCAB_SIZE}.")
+            if max_len < 1 or max_len > MAX_SEQ_LEN:
+                raise ValueError(f"max_len must be between 1 and {MAX_SEQ_LEN}.")
             train_texts = [texts[i] for i in tr_idx]
             val_texts = [texts[i] for i in val_idx]
             vocab = fit_tokenizer(train_texts, vocab_size=vocab_size)
@@ -255,6 +308,8 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
                 n_train=int(len(x_train)),
                 n_val=int(len(x_val)),
                 feature_names=[text_col],
+                truncated=csv_truncated,
+                warnings=csv_warnings,
             )
         else:
             req_feats = config.get("features")
@@ -282,10 +337,12 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
             prep_stats: dict[str, Any] = {}
 
             if num_cols:
-                imp = SimpleImputer(strategy="median")
+                tr_num_df = X_tr_df[num_cols].replace([np.inf, -np.inf], np.nan)
+                val_num_df = X_val_df[num_cols].replace([np.inf, -np.inf], np.nan)
+                imp = SimpleImputer(strategy="median", keep_empty_features=True)
                 scaler = StandardScaler()
-                x_tr_num = scaler.fit_transform(imp.fit_transform(X_tr_df[num_cols])).astype(np.float32)
-                x_val_num = scaler.transform(imp.transform(X_val_df[num_cols])).astype(np.float32)
+                x_tr_num = scaler.fit_transform(imp.fit_transform(tr_num_df)).astype(np.float32)
+                x_val_num = scaler.transform(imp.transform(val_num_df)).astype(np.float32)
                 parts_tr.append(x_tr_num)
                 parts_val.append(x_val_num)
                 out_feat_names.extend(num_cols)
@@ -322,10 +379,18 @@ def prepare_dataset(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
                 n_val=int(len(x_val)),
                 feature_names=out_feat_names,
                 preprocessing=prep_stats,
+                truncated=csv_truncated,
+                warnings=csv_warnings,
             )
 
-    np.savez(d / "prepared.npz", x_train=x_train, y_train=y_train, x_val=x_val, y_val=y_val)
-    (d / "meta.json").write_text(json.dumps(meta.model_dump(), indent=2), encoding="utf-8")
+    tmp_npz = d / "prepared.tmp.npz"
+    with tmp_npz.open("wb") as fh:
+        np.savez(fh, x_train=x_train, y_train=y_train, x_val=x_val, y_val=y_val)
+    os.replace(tmp_npz, d / "prepared.npz")
+
+    tmp_meta = d / "meta.json.tmp"
+    tmp_meta.write_text(json.dumps(meta.model_dump(), indent=2), encoding="utf-8")
+    os.replace(tmp_meta, d / "meta.json")
 
     info["profile"] = prof
     info["prepared"] = True

@@ -39,6 +39,7 @@ export function SuggestionsPanel() {
         </div>
         <button
           type="button"
+          aria-label="Close suggestions"
           onClick={() => setOpen(false)}
           className="rounded p-1 text-slate-500 hover:text-slate-200"
         >
@@ -82,12 +83,17 @@ export function SuggestionsPanel() {
               </div>
               {items.map((s) => (
                 <div key={s.id} className={`rounded-lg border p-2.5 text-[11px] space-y-1.5 ${border}`}>
-                  <div
-                    className={`leading-relaxed text-slate-200 ${s.node_id ? 'cursor-pointer hover:underline' : ''}`}
-                    onClick={() => s.node_id && selectNode(s.node_id)}
-                  >
-                    {s.message}
-                  </div>
+                  {s.node_id ? (
+                    <button
+                      type="button"
+                      onClick={() => selectNode(s.node_id!)}
+                      className="text-left leading-relaxed text-slate-200 hover:underline"
+                    >
+                      {s.message}
+                    </button>
+                  ) : (
+                    <div className="leading-relaxed text-slate-200">{s.message}</div>
+                  )}
                   {s.fix && (
                     <button
                       type="button"

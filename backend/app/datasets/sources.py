@@ -8,9 +8,21 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..config import MAX_DOWNLOAD_BYTES
 from .profile import profile_dataset
 from .registry import create_dataset_dir, get_dataset_info, save_info
-from .safety import safe_extract_zip, sniff_file_kind, stream_download, validate_http_url
+from .safety import (
+    dir_size_bytes,
+    ensure_within,
+    safe_extract_zip,
+    safe_filename,
+    sniff_file_kind,
+    stream_download,
+    validate_gdrive_url,
+    validate_hf_repo_id,
+    validate_http_url,
+    validate_kaggle_slug,
+)
 
 BUILTIN_DATASETS: dict[str, dict[str, str]] = {
     "iris": {"name": "Iris (tabular, 3 classes)", "kind": "tabular", "source_type": "sklearn"},
@@ -85,8 +97,9 @@ def load_builtin_source(name: str) -> dict[str, Any]:
 
 def load_url_source(url: str, name: str | None = None) -> dict[str, Any]:
     clean_url = validate_http_url(url)
-    ds_name = name or clean_url.rstrip("/").split("/")[-1].split("?")[0] or "url_dataset"
-    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"url:{clean_url}")
+    raw_label = name if name is not None else clean_url.rstrip("/").split("/")[-1].split("?")[0]
+    ds_name = safe_filename(raw_label, fallback="url_dataset")
+    ds_id, ds_dir = create_dataset_dir(name=Path(ds_name).stem or "url_dataset", source=f"url:{clean_url}")
     raw_dir = ds_dir / "raw"
     tmp_file = ds_dir / "_download.tmp"
     try:
@@ -97,20 +110,42 @@ def load_url_source(url: str, name: str | None = None) -> dict[str, Any]:
             tmp_file.unlink(missing_ok=True)
         else:
             fname = ds_name if ds_name.lower().endswith((".csv", ".tsv")) else f"{ds_name}.csv"
-            shutil.move(str(tmp_file), str(raw_dir / fname))
+            dest = ensure_within(raw_dir, raw_dir / safe_filename(fname, fallback="url_dataset.csv"))
+            shutil.move(str(tmp_file), str(dest))
         return _finalize_profile(ds_id, ds_dir)
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)
         raise
 
 
-def load_upload_source(filename: str, content: bytes) -> dict[str, Any]:
-    from ..config import MAX_DOWNLOAD_BYTES
+def ingest_upload_file(filename: str, tmp_file: Path) -> dict[str, Any]:
+    """Ingest a file already streamed to disk (avoids buffering large uploads in RAM)."""
+    if tmp_file.stat().st_size > MAX_DOWNLOAD_BYTES:
+        raise ValueError(f"Upload exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
+    clean_name = safe_filename(filename, fallback="upload.csv")
+    ds_id, ds_dir = create_dataset_dir(name=Path(clean_name).stem or "upload", source=f"upload:{clean_name}")
+    raw_dir = ds_dir / "raw"
+    try:
+        kind = sniff_file_kind(tmp_file)
+        if kind == "zip" or clean_name.lower().endswith(".zip"):
+            safe_extract_zip(tmp_file, raw_dir)
+            tmp_file.unlink(missing_ok=True)
+        else:
+            out_name = clean_name if clean_name.lower().endswith((".csv", ".tsv")) else f"{clean_name}.csv"
+            dest = ensure_within(raw_dir, raw_dir / safe_filename(out_name, fallback="upload.csv"))
+            shutil.move(str(tmp_file), str(dest))
+        return _finalize_profile(ds_id, ds_dir)
+    except Exception:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        tmp_file.unlink(missing_ok=True)
+        raise
 
+
+def load_upload_source(filename: str, content: bytes) -> dict[str, Any]:
     if len(content) > MAX_DOWNLOAD_BYTES:
         raise ValueError(f"Upload exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
-    clean_name = Path(filename or "upload.csv").name
-    ds_id, ds_dir = create_dataset_dir(name=Path(clean_name).stem, source=f"upload:{clean_name}")
+    clean_name = safe_filename(filename, fallback="upload.csv")
+    ds_id, ds_dir = create_dataset_dir(name=Path(clean_name).stem or "upload", source=f"upload:{clean_name}")
     raw_dir = ds_dir / "raw"
     tmp_file = ds_dir / "_upload.tmp"
     try:
@@ -121,7 +156,8 @@ def load_upload_source(filename: str, content: bytes) -> dict[str, Any]:
             tmp_file.unlink(missing_ok=True)
         else:
             out_name = clean_name if clean_name.lower().endswith((".csv", ".tsv")) else f"{clean_name}.csv"
-            shutil.move(str(tmp_file), str(raw_dir / out_name))
+            dest = ensure_within(raw_dir, raw_dir / safe_filename(out_name, fallback="upload.csv"))
+            shutil.move(str(tmp_file), str(dest))
         return _finalize_profile(ds_id, ds_dir)
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)
@@ -136,12 +172,13 @@ def load_hf_source(
 ) -> dict[str, Any]:
     import datasets as hf_datasets
 
-    ds_name = name or repo_id.split("/")[-1]
-    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"hf:{repo_id}")
+    clean_repo = validate_hf_repo_id(repo_id)
+    ds_name = safe_filename(name or clean_repo.split("/")[-1], fallback="hf_dataset")
+    ds_id, ds_dir = create_dataset_dir(name=Path(ds_name).stem or "hf_dataset", source=f"hf:{clean_repo}")
     raw_dir = ds_dir / "raw"
     try:
         loaded = hf_datasets.load_dataset(
-            repo_id,
+            clean_repo,
             name=config or None,
             split=split or None,
         )
@@ -152,6 +189,9 @@ def load_hf_source(
                 ds = loaded[next(iter(loaded.keys()))]
         else:
             ds = loaded
+
+        if len(ds) == 0:
+            raise ValueError(f"Hugging Face dataset {clean_repo!r} is empty.")
 
         # Inspect features for Image + Label
         img_col = None
@@ -175,6 +215,7 @@ def load_hf_source(
             target_shape = first_arr.shape
             arrs: list[np.ndarray] = []
             labels: list[int] = []
+            running_bytes = 0
 
             for i in range(max_imgs):
                 row = ds[i]
@@ -184,6 +225,9 @@ def load_hf_source(
                     break
                 if arr.ndim == 2:
                     arr = arr[..., None]
+                running_bytes += arr.nbytes
+                if running_bytes > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(f"Hugging Face dataset exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
                 arrs.append(arr)
                 labels.append(int(row[label_col]))
 
@@ -213,13 +257,15 @@ def load_hf_source(
                 for i in range(cap):
                     row = ds[i]
                     lbl = int(row[label_col])
-                    cname = class_names[lbl] if lbl < len(class_names) else str(lbl)
-                    cdir = raw_dir / cname
+                    cname = safe_filename(class_names[lbl] if lbl < len(class_names) else str(lbl), fallback=str(lbl))
+                    cdir = ensure_within(raw_dir, raw_dir / cname)
                     cdir.mkdir(parents=True, exist_ok=True)
                     pil_img = row[img_col]
                     if not isinstance(pil_img, Image.Image):
                         pil_img = Image.fromarray(np.asarray(pil_img, dtype=np.uint8))
                     pil_img.save(cdir / f"{i:06d}.png")
+                    if i % 200 == 0 and dir_size_bytes(raw_dir) > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(f"Hugging Face dataset exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
         else:
             cap = min(len(ds), 200_000)
             ds_sub = ds.select(range(cap))
@@ -228,6 +274,8 @@ def load_hf_source(
                 df = pd.DataFrame(df)
             df.to_csv(raw_dir / "hf_data.csv", index=False)
 
+        if dir_size_bytes(raw_dir) > MAX_DOWNLOAD_BYTES:
+            raise ValueError(f"Hugging Face dataset exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
         return _finalize_profile(ds_id, ds_dir)
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)
@@ -235,14 +283,11 @@ def load_hf_source(
 
 
 def load_kaggle_source(slug: str, username: str, key: str) -> dict[str, Any]:
-    clean_slug = slug.strip().strip("/")
-    parts = clean_slug.split("/")
-    if len(parts) != 2 or not all(parts):
-        raise ValueError("Kaggle dataset slug must be in 'owner/dataset' format.")
+    owner, dataset_name = validate_kaggle_slug(slug)
     if not username or not key:
         raise ValueError("Kaggle username and API key are required.")
 
-    owner, dataset_name = parts
+    clean_slug = f"{owner}/{dataset_name}"
     url = f"https://www.kaggle.com/api/v1/datasets/download/{owner}/{dataset_name}"
     ds_id, ds_dir = create_dataset_dir(name=dataset_name, source=f"kaggle:{clean_slug}")
     raw_dir = ds_dir / "raw"
@@ -255,7 +300,8 @@ def load_kaggle_source(slug: str, username: str, key: str) -> dict[str, Any]:
             safe_extract_zip(tmp_zip, raw_dir)
             tmp_zip.unlink(missing_ok=True)
         else:
-            shutil.move(str(tmp_zip), str(raw_dir / f"{dataset_name}.csv"))
+            fname = safe_filename(f"{dataset_name}.csv", fallback="kaggle.csv")
+            shutil.move(str(tmp_zip), str(ensure_within(raw_dir, raw_dir / fname)))
         return _finalize_profile(ds_id, ds_dir)
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)
@@ -265,24 +311,28 @@ def load_kaggle_source(slug: str, username: str, key: str) -> dict[str, Any]:
 def load_gdrive_source(url: str, name: str | None = None) -> dict[str, Any]:
     import gdown
 
-    clean_url = validate_http_url(url)
-    ds_name = name or "gdrive_dataset"
-    ds_id, ds_dir = create_dataset_dir(name=ds_name, source=f"gdrive:{clean_url}")
+    clean_url = validate_gdrive_url(url)
+    ds_name = safe_filename(name or "gdrive_dataset", fallback="gdrive_dataset")
+    ds_id, ds_dir = create_dataset_dir(name=Path(ds_name).stem or "gdrive_dataset", source=f"gdrive:{clean_url}")
     raw_dir = ds_dir / "raw"
     try:
         if "/folders/" in clean_url:
             gdown.download_folder(clean_url, output=str(raw_dir), quiet=True, use_cookies=False)
+            if dir_size_bytes(raw_dir) > MAX_DOWNLOAD_BYTES:
+                raise ValueError(f"Google Drive download exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
         else:
             tmp_out = ds_dir / "_gdrive.tmp"
             out_path = gdown.download(clean_url, output=str(tmp_out), fuzzy=True, quiet=True)
             if not out_path or not Path(out_path).exists():
                 raise RuntimeError("gdown failed to download public Google Drive link.")
             out_p = Path(out_path)
+            if out_p.stat().st_size > MAX_DOWNLOAD_BYTES:
+                raise ValueError(f"Google Drive download exceeds size limit of {MAX_DOWNLOAD_BYTES} bytes.")
             if sniff_file_kind(out_p) == "zip":
                 safe_extract_zip(out_p, raw_dir)
                 out_p.unlink(missing_ok=True)
             else:
-                shutil.move(str(out_p), str(raw_dir / "gdrive_data.csv"))
+                shutil.move(str(out_p), str(ensure_within(raw_dir, raw_dir / "gdrive_data.csv")))
         return _finalize_profile(ds_id, ds_dir)
     except Exception:
         shutil.rmtree(ds_dir, ignore_errors=True)

@@ -1,20 +1,23 @@
 import { chromium } from '@playwright/test'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 const BASE_URL = process.env.MODELFLOW_URL || 'http://127.0.0.1:8000'
 const SHOT_DIR =
-  process.env.MODELFLOW_SHOT_DIR ||
-  '/home/chocomaltt/.gemini/antigravity-cli/brain/a66b1ceb-be07-4c85-8b8f-775db057efde'
+  process.env.MODELFLOW_SHOT_DIR || path.join(os.tmpdir(), 'modelflow-e2e-shots')
 
 fs.mkdirSync(SHOT_DIR, { recursive: true })
 
 async function main() {
-  const browser = await chromium.launch({
+  const launchOpts = {
     headless: true,
-    executablePath: '/usr/bin/google-chrome',
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  })
+  }
+  if (process.env.CHROME_PATH) {
+    launchOpts.executablePath = process.env.CHROME_PATH
+  }
+  const browser = await chromium.launch(launchOpts)
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const errors = []
   page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`))
@@ -48,7 +51,7 @@ async function main() {
     await epochsInput.fill('3')
 
     // Add second export row: tflite / dynamic
-    await page.getByRole('button', { name: 'Add' }).click()
+    await page.getByRole('button', { name: 'Add export' }).click()
     await page.locator('select[aria-label="Export format 1"]').selectOption('tflite')
     await page.locator('select[aria-label="Export quantization 1"]').selectOption('dynamic')
     await page.waitForTimeout(500)
@@ -73,7 +76,7 @@ async function main() {
     await page.waitForTimeout(300)
     const epochsInputPt = page.locator('div[title*="Maximum training epochs"] input[type="number"]')
     await epochsInputPt.fill('3')
-    await page.getByRole('button', { name: 'Add' }).click()
+    await page.getByRole('button', { name: 'Add export' }).click()
     await page.locator('select[aria-label="Export format 1"]').selectOption('onnx')
     await page.locator('select[aria-label="Export quantization 1"]').selectOption('dynamic_int8')
     await page.waitForTimeout(500)

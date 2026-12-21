@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -6,14 +6,17 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
   useReactFlow,
   type Connection,
   type EdgeChangeset,
+  type EdgeTypes,
   type IsValidConnection,
   type NodeChangeset,
   type NodeTypes,
 } from '@xyflow/react'
 import {
+  findEdgeAtPoint,
   fromFlow,
   isValidMFConnection,
   toFlowEdges,
@@ -22,11 +25,18 @@ import {
   type FlowNode,
 } from '../graphAdapter'
 import { useStore } from '../store'
+import { InsertableEdge } from './InsertableEdge'
 import { LayerNode } from './LayerNode'
 
 const nodeTypes: NodeTypes = {
   layer: LayerNode as unknown as NodeTypes[string],
 }
+
+const edgeTypes: EdgeTypes = {
+  insertable: InsertableEdge as unknown as EdgeTypes[string],
+}
+
+const SINGLETON_TYPES = new Set(['Dataset', 'Output', 'Trainer'])
 
 function CanvasInner() {
   const { screenToFlowPosition, fitView } = useReactFlow<FlowNode, FlowEdge>()
@@ -38,7 +48,9 @@ function CanvasInner() {
   const pushUndoSnapshot = useStore((s) => s.pushUndoSnapshot)
   const selectNode = useStore((s) => s.selectNode)
   const addNode = useStore((s) => s.addNode)
+  const insertNodeOnEdge = useStore((s) => s.insertNodeOnEdge)
   const scheduleValidate = useStore((s) => s.scheduleValidate)
+  const pushToast = useStore((s) => s.pushToast)
   const drawerOpen = useStore((s) => s.drawerOpen)
   const undo = useStore((s) => s.undo)
   const redo = useStore((s) => s.redo)
@@ -47,26 +59,62 @@ function CanvasInner() {
     toFlowNodes(graph).map((n) => ({ ...n, selected: n.id === selectedNodeId })),
   )
   const [rfEdges, setRfEdges] = useState<FlowEdge[]>(() => toFlowEdges(graph))
+  const [dropEdgeId, setDropEdgeId] = useState<string | null>(null)
 
-  // Sync store graph -> React Flow state while preserving React Flow's `measured` dimensions
+  const rfNodesRef = useRef<FlowNode[]>(rfNodes)
+  const rfEdgesRef = useRef<FlowEdge[]>(rfEdges)
+  const graphRef = useRef(graph)
+  const lastInternalSelectionRef = useRef<string | null>(selectedNodeId)
+
   useEffect(() => {
-    setRfNodes((prev) => {
-      const prevById = new Map(prev.map((n) => [n.id, n]))
-      return toFlowNodes(graph).map((n) => {
-        const existing = prevById.get(n.id)
-        return existing
-          ? {
-              ...n,
-              selected: n.id === selectedNodeId,
-              measured: existing.measured,
-              width: existing.width,
-              height: existing.height,
-            }
-          : { ...n, selected: n.id === selectedNodeId }
-      })
+    rfNodesRef.current = rfNodes
+  }, [rfNodes])
+
+  useEffect(() => {
+    rfEdgesRef.current = rfEdges
+  }, [rfEdges])
+
+  // Sync store graph -> React Flow state while preserving `measured` dimensions and multi-selection
+  useEffect(() => {
+    graphRef.current = graph
+    const nextNodes = toFlowNodes(graph)
+    const prevById = new Map(rfNodesRef.current.map((n) => [n.id, n]))
+    const mergedNodes = nextNodes.map((n) => {
+      const existing = prevById.get(n.id)
+      return existing
+        ? {
+            ...n,
+            selected: existing.selected,
+            measured: existing.measured,
+            width: existing.width,
+            height: existing.height,
+          }
+        : n
     })
-    setRfEdges(toFlowEdges(graph))
-  }, [graph, selectedNodeId])
+    rfNodesRef.current = mergedNodes
+    setRfNodes(mergedNodes)
+
+    const prevEdgeSelected = new Map(rfEdgesRef.current.map((e) => [e.id, Boolean(e.selected)]))
+    const mergedEdges = toFlowEdges(graph).map((e) => ({
+      ...e,
+      selected: prevEdgeSelected.get(e.id) ?? false,
+    }))
+    rfEdgesRef.current = mergedEdges
+    setRfEdges(mergedEdges)
+  }, [graph])
+
+  // Mirror external selection changes (e.g. clicking a suggestion or adding a node)
+  // without collapsing multi-selection created by box-select or Shift/Ctrl+click.
+  useEffect(() => {
+    if (selectedNodeId === lastInternalSelectionRef.current) return
+    lastInternalSelectionRef.current = selectedNodeId
+    const updated = rfNodesRef.current.map((n) => {
+      const shouldSelect = n.id === selectedNodeId
+      return Boolean(n.selected) === shouldSelect ? n : { ...n, selected: shouldSelect }
+    })
+    rfNodesRef.current = updated
+    setRfNodes(updated)
+  }, [selectedNodeId])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,10 +126,14 @@ function CanvasInner() {
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       if (inInput) return
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      const key = e.key.toLowerCase()
+      if ((e.ctrlKey || e.metaKey) && key === 'z') {
         e.preventDefault()
         if (e.shiftKey) redo()
         else undo()
+      } else if ((e.ctrlKey || e.metaKey) && key === 'y') {
+        e.preventDefault()
+        redo()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -91,59 +143,73 @@ function CanvasInner() {
   const onNodesChange = useCallback(
     (changes: NodeChangeset<FlowNode>) => {
       const list = changes.toArray()
-      for (const ch of list) {
-        if (ch.type === 'select' && ch.selected) {
-          selectNode(ch.id)
-        }
-      }
-
+      const hasSelect = list.some((c) => c.type === 'select')
+      const prevNodes = rfNodesRef.current
+      const prevEdges = rfEdgesRef.current
       const hasRemove = list.some((c) => c.type === 'remove')
       const hasDragEnd = list.some((c) => c.type === 'position' && c.dragging === false)
 
-      setRfNodes((prev) => {
-        let next = changes.applyTo(prev)
-        if (hasRemove) {
-          // Restore any accidentally removed required singleton nodes
-          const missingSingletons = prev.filter(
-            (p) =>
-              (p.data.mfType === 'Dataset' ||
-                p.data.mfType === 'Output' ||
-                p.data.mfType === 'Trainer') &&
-              !next.some((n) => n.id === p.id),
-          )
-          if (missingSingletons.length > 0) {
-            next = [...next, ...missingSingletons]
-          }
+      let nextNodes = changes.applyTo(prevNodes)
+      if (hasSelect) {
+        const selectedIds = nextNodes.filter((n) => n.selected).map((n) => n.id)
+        const nextInspectorId = selectedIds.length === 1 ? selectedIds[0] : null
+        if (nextInspectorId !== lastInternalSelectionRef.current) {
+          lastInternalSelectionRef.current = nextInspectorId
+          selectNode(nextInspectorId)
         }
-        if (hasRemove) {
-          const liveIds = new Set(next.map((n) => n.id))
-          const mf = fromFlow(next, rfEdges)
-          const cleanEdges = mf.edges.filter((e) => liveIds.has(e.source) && liveIds.has(e.target))
-          queueMicrotask(() => setGraph({ ...mf, edges: cleanEdges }, true))
-        } else if (hasDragEnd) {
-          const mf = fromFlow(next, rfEdges)
-          queueMicrotask(() => setGraphSilently(mf.nodes, mf.edges))
+      }
+      if (hasRemove) {
+        const blockedSingletons = prevNodes.filter(
+          (p) =>
+            SINGLETON_TYPES.has(p.data.mfType) && !nextNodes.some((n) => n.id === p.id),
+        )
+        if (blockedSingletons.length > 0) {
+          nextNodes = [...nextNodes, ...blockedSingletons]
+          const names = blockedSingletons.map((n) => n.data.mfType).join(', ')
+          pushToast('warning', `Cannot delete required ${names} node${blockedSingletons.length > 1 ? 's' : ''}.`)
         }
-        return next
-      })
+        const liveIds = new Set(nextNodes.map((n) => n.id))
+        const nextEdges = prevEdges.filter((e) => liveIds.has(e.source) && liveIds.has(e.target))
+        const changed =
+          nextNodes.length !== prevNodes.length || nextEdges.length !== prevEdges.length
+
+        rfNodesRef.current = nextNodes
+        rfEdgesRef.current = nextEdges
+        setRfNodes(nextNodes)
+        if (nextEdges.length !== prevEdges.length) {
+          setRfEdges(nextEdges)
+        }
+        if (changed) {
+          const mf = fromFlow(nextNodes, nextEdges)
+          setGraph(mf, true)
+        }
+        return
+      }
+
+      rfNodesRef.current = nextNodes
+      setRfNodes(nextNodes)
+      if (hasDragEnd) {
+        const mf = fromFlow(nextNodes, prevEdges)
+        setGraphSilently(mf.nodes, mf.edges)
+      }
     },
-    [rfEdges, selectNode, setGraph, setGraphSilently],
+    [selectNode, setGraph, setGraphSilently, pushToast],
   )
 
   const onEdgesChange = useCallback(
     (changes: EdgeChangeset<FlowEdge>) => {
       const list = changes.toArray()
       const hasRemove = list.some((c) => c.type === 'remove')
-      setRfEdges((prev) => {
-        const next = changes.applyTo(prev)
-        if (hasRemove) {
-          const mf = fromFlow(rfNodes, next)
-          queueMicrotask(() => setGraph(mf, true))
-        }
-        return next
-      })
+      const prevEdges = rfEdgesRef.current
+      const nextEdges = changes.applyTo(prevEdges)
+      rfEdgesRef.current = nextEdges
+      setRfEdges(nextEdges)
+      if (hasRemove && nextEdges.length !== prevEdges.length) {
+        const mf = fromFlow(rfNodesRef.current, nextEdges)
+        setGraph(mf, true)
+      }
     },
-    [rfNodes, setGraph],
+    [setGraph],
   )
 
   const isValidConnection = useCallback<IsValidConnection<FlowEdge>>(
@@ -153,36 +219,76 @@ function CanvasInner() {
 
   const onConnect = useCallback(
     (conn: Connection) => {
-      if (!isValidMFConnection(graph.nodes, graph.edges, conn.source, conn.target, catalog)) return
+      const curr = graphRef.current
+      if (!isValidMFConnection(curr.nodes, curr.edges, conn.source, conn.target, catalog)) return
       const id = `e_${Math.random().toString(36).slice(2, 8)}`
       const nextEdges = [
-        ...graph.edges,
+        ...curr.edges,
         { id, source: conn.source!, target: conn.target! },
       ]
-      setGraph({ ...graph, edges: nextEdges }, true)
+      setGraph({ ...curr, edges: nextEdges }, true)
       scheduleValidate()
     },
-    [graph, catalog, setGraph, scheduleValidate],
+    [catalog, setGraph, scheduleValidate],
   )
 
   const onNodeDragStart = useCallback(() => {
-    pushUndoSnapshot(graph)
-  }, [graph, pushUndoSnapshot])
+    pushUndoSnapshot(graphRef.current)
+  }, [pushUndoSnapshot])
 
-  const onDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault()
-    e.dataTransfer.dropEffect = 'move'
+  const renderedEdges = useMemo(
+    () =>
+      rfEdges.map((e) =>
+        e.id === dropEdgeId
+          ? { ...e, data: { ...(e.data ?? {}), isDropTarget: true } }
+          : (e.data as { isDropTarget?: boolean } | undefined)?.isDropTarget
+            ? { ...e, data: { ...(e.data ?? {}), isDropTarget: false } }
+            : e,
+      ),
+    [rfEdges, dropEdgeId],
+  )
+
+  const onDragOver = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'move'
+      if (!Array.from(e.dataTransfer.types).includes('application/modelflow')) {
+        if (dropEdgeId !== null) setDropEdgeId(null)
+        return
+      }
+      const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY })
+      const hit = findEdgeAtPoint(rfNodesRef.current, rfEdgesRef.current, pos, 44)
+      if (hit !== dropEdgeId) setDropEdgeId(hit)
+    },
+    [screenToFlowPosition, dropEdgeId],
+  )
+
+  const onDragLeave = useCallback((e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDropEdgeId(null)
+    }
   }, [])
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault()
       const layerType = e.dataTransfer.getData('application/modelflow')
+      const targetEdge = dropEdgeId
+      setDropEdgeId(null)
       if (!layerType) return
+      if (targetEdge && !SINGLETON_TYPES.has(layerType)) {
+        insertNodeOnEdge(targetEdge, layerType)
+        return
+      }
       const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY })
+      const hit = findEdgeAtPoint(rfNodesRef.current, rfEdgesRef.current, pos, 44)
+      if (hit && !SINGLETON_TYPES.has(layerType)) {
+        insertNodeOnEdge(hit, layerType)
+        return
+      }
       addNode(layerType, pos.x - 95, pos.y - 30)
     },
-    [screenToFlowPosition, addNode],
+    [screenToFlowPosition, addNode, insertNodeOnEdge, dropEdgeId],
   )
 
   // Fit view smoothly when node count or drawer layout changes
@@ -192,17 +298,34 @@ function CanvasInner() {
   }, [graph.nodes.length, drawerOpen, fitView])
 
   return (
-    <div className="relative h-full flex-1 bg-[#090b10]" onDragOver={onDragOver} onDrop={onDrop}>
+    <div
+      className="relative h-full flex-1 bg-[#090b10]"
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       <ReactFlow
         nodes={rfNodes}
-        edges={rfEdges}
+        edges={renderedEdges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
         onNodeDragStart={onNodeDragStart}
+        onSelectionDragStart={onNodeDragStart}
         isValidConnection={isValidConnection}
-        onPaneClick={() => selectNode(null)}
+        onPaneClick={() => {
+          lastInternalSelectionRef.current = null
+          selectNode(null)
+        }}
+        selectionOnDrag
+        selectionMode={SelectionMode.Partial}
+        panOnScroll
+        zoomOnScroll={false}
+        zoomOnPinch
+        panOnDrag={[1, 2]}
+        multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
         fitView
         fitViewOptions={{ padding: 0.22 }}
         deleteKeyCode={['Backspace', 'Delete']}

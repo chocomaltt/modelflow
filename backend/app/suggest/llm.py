@@ -73,6 +73,8 @@ def ask_gemini_suggestions(
     )
     raw_text = getattr(resp, "text", "") or "{}"
     parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        parsed = {}
     advice = str(parsed.get("advice_markdown", ""))
     raw_fixes = parsed.get("fixes") or []
 

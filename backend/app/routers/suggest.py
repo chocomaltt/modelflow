@@ -8,10 +8,11 @@ from pydantic import BaseModel
 
 from mfcore.graph import validate_graph
 from mfcore.schemas import FixOp, Graph
+from ..config import DEBUG
 from ..jobs.manager import load_dataset_meta
 from ..suggest.llm import MissingApiKeyError, ask_gemini_suggestions
 from ..suggest.next import next_layers
-from ..suggest.patches import apply_fix
+from ..suggest.patches import apply_fix, validate_fix_op
 from ..suggest.rules import analyze_suggestions
 from ..suggest.templates import TEMPLATE_LIST, build_template
 
@@ -75,6 +76,10 @@ async def create_from_template(name: str, req: TemplateRequest) -> dict[str, Any
 @router.post("/suggest/apply")
 async def apply_suggestion_fix(req: ApplyFixRequest) -> dict[str, Any]:
     meta = _meta_for_graph(req.graph)
+    trainer = next((n for n in req.graph.nodes if n.type == "Trainer"), None)
+    framework = str(trainer.params.get("framework", "tensorflow")) if trainer else "tensorflow"
+    if not validate_fix_op(req.fix, req.graph, framework=framework):
+        raise HTTPException(status_code=400, detail=f"Invalid or disallowed fix operation: {req.fix.op}")
     try:
         new_graph = apply_fix(req.graph, req.fix, meta=meta)
         return new_graph.model_dump()
@@ -100,4 +105,5 @@ async def suggest_llm(
     except MissingApiKeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gemini suggestion failed: {exc}")
+        detail = f"Gemini suggestion failed: {exc}" if DEBUG else "Gemini suggestion failed"
+        raise HTTPException(status_code=500, detail=detail)
