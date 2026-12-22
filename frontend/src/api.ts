@@ -13,6 +13,7 @@ import type {
   JobSummary,
   MFGraph,
   NextLayerCandidate,
+  PrepareConfig,
   Suggestion,
   TemplateMeta,
   ValidationResult,
@@ -53,9 +54,110 @@ function geminiHeaders(): Record<string, string> {
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const FASTAPI_LOC_PREFIXES = new Set(['body', 'query', 'path', 'header', 'cookie'])
 
-function formatErrorDetail(detail: unknown): string {
+export const PREPARE_LIMITS = {
+  minValSplit: 0.05,
+  maxValSplit: 0.5,
+  minImageSize: 1,
+  maxImageSize: 1024,
+  minMaxLen: 1,
+  maxMaxLen: 10_000,
+  minVocabSize: 2,
+  maxVocabSize: 200_000,
+} as const
+
+export function clampInt(raw: string | number, fallback: number, min: number, max: number): number {
+  const n = typeof raw === 'number' ? Math.trunc(raw) : parseInt(raw, 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+export interface BuildPrepareConfigInput {
+  kind: 'tabular' | 'text' | 'image_folder' | 'hf_image'
+  valSplit: number
+  task: 'auto' | 'binary' | 'multiclass' | 'regression'
+  selectedCsv?: string
+  target?: string
+  textColumn?: string
+  imgH?: string | number
+  imgW?: string | number
+  grayscale?: boolean
+  maxLen?: string | number
+  vocabSize?: string | number
+}
+
+export function buildPrepareConfig(input: BuildPrepareConfigInput): PrepareConfig {
+  const rawSplit = Number.isFinite(input.valSplit) ? input.valSplit : 0.2
+  const val_split = Math.min(
+    PREPARE_LIMITS.maxValSplit,
+    Math.max(PREPARE_LIMITS.minValSplit, rawSplit),
+  )
+  const cfg: PrepareConfig = {
+    val_split,
+    task: input.task,
+  }
+  if (input.kind === 'image_folder' || input.kind === 'hf_image') {
+    cfg.image_size = [
+      clampInt(input.imgH ?? 64, 64, PREPARE_LIMITS.minImageSize, PREPARE_LIMITS.maxImageSize),
+      clampInt(input.imgW ?? 64, 64, PREPARE_LIMITS.minImageSize, PREPARE_LIMITS.maxImageSize),
+    ]
+    cfg.grayscale = Boolean(input.grayscale)
+  } else {
+    const selectedCsv = input.selectedCsv?.trim()
+    const target = input.target?.trim()
+    if (selectedCsv) cfg.selected_csv = selectedCsv
+    if (target) cfg.target = target
+    if (input.kind === 'text') {
+      const textColumn = input.textColumn?.trim()
+      if (textColumn) cfg.text_column = textColumn
+      cfg.max_len = clampInt(
+        input.maxLen ?? 200,
+        200,
+        PREPARE_LIMITS.minMaxLen,
+        PREPARE_LIMITS.maxMaxLen,
+      )
+      cfg.vocab_size = clampInt(
+        input.vocabSize ?? 20000,
+        20000,
+        PREPARE_LIMITS.minVocabSize,
+        PREPARE_LIMITS.maxVocabSize,
+      )
+    }
+  }
+  return cfg
+}
+
+export function formatErrorDetail(detail: unknown): string {
   if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    const msgs: string[] = []
+    for (const item of detail) {
+      if (typeof item === 'string') {
+        if (item.trim()) msgs.push(item.trim())
+        continue
+      }
+      if (item && typeof item === 'object') {
+        const rec = item as { loc?: unknown; msg?: unknown }
+        const msg = typeof rec.msg === 'string' ? rec.msg.trim() : ''
+        if (!msg) continue
+        let locStr = ''
+        if (Array.isArray(rec.loc)) {
+          const rawParts = rec.loc.filter(
+            (p): p is string | number => typeof p === 'string' || typeof p === 'number',
+          )
+          const parts =
+            rawParts.length > 1 && FASTAPI_LOC_PREFIXES.has(String(rawParts[0]))
+              ? rawParts.slice(1)
+              : rawParts
+          locStr = parts.map(String).join('.')
+        }
+        msgs.push(locStr ? `${locStr}: ${msg}` : msg)
+      }
+    }
+    if (msgs.length > 0) return msgs.join(' · ')
+    return JSON.stringify(detail)
+  }
   if (detail && typeof detail === 'object') {
     const d = detail as {
       global_errors?: unknown
@@ -112,22 +214,25 @@ export const api = {
   health: () => request<HealthResponse>('/api/health'),
   catalog: () => request<Catalog>('/api/catalog'),
 
-  validateGraph: (graph: MFGraph) =>
+  validateGraph: (graph: MFGraph, signal?: AbortSignal) =>
     request<ValidationResult>('/api/graph/validate', {
       method: 'POST',
       body: JSON.stringify(graph),
+      signal,
     }),
 
-  suggest: (graph: MFGraph) =>
+  suggest: (graph: MFGraph, signal?: AbortSignal) =>
     request<Suggestion[]>('/api/suggest', {
       method: 'POST',
       body: JSON.stringify(graph),
+      signal,
     }),
 
-  suggestNext: (graph: MFGraph, nodeId: string) =>
+  suggestNext: (graph: MFGraph, nodeId: string, signal?: AbortSignal) =>
     request<NextLayerCandidate[]>('/api/suggest/next', {
       method: 'POST',
       body: JSON.stringify({ graph, node_id: nodeId }),
+      signal,
     }),
 
   templates: () => request<TemplateMeta[]>('/api/templates'),
@@ -204,7 +309,7 @@ export const api = {
       body: JSON.stringify({ url, name }),
     }),
 
-  prepareDataset: (id: string, config: Record<string, unknown>) =>
+  prepareDataset: (id: string, config: PrepareConfig) =>
     request<DatasetInfo>(`/api/datasets/${encodeURIComponent(id)}/prepare`, {
       method: 'POST',
       body: JSON.stringify(config),
@@ -231,7 +336,7 @@ export const api = {
     `/api/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(filename)}`,
 }
 
-const NON_RETRYABLE_WS_CODES = new Set([4403, 4404])
+const NON_RETRYABLE_WS_CODES = new Set([1000, 4403, 4404])
 
 export function subscribeJob(
   jobId: string,
@@ -260,7 +365,8 @@ export function subscribeJob(
       }
     }
     ws.onclose = (ev) => {
-      if (closed || NON_RETRYABLE_WS_CODES.has(ev.code)) {
+      if (closed) return
+      if (NON_RETRYABLE_WS_CODES.has(ev.code)) {
         closed = true
         onClose?.(ev.code)
         return
@@ -269,6 +375,7 @@ export function subscribeJob(
       if (attempt <= 5) {
         timer = globalThis.setTimeout(connect, Math.min(4000, 400 * attempt))
       } else {
+        closed = true
         onClose?.(ev.code)
       }
     }
@@ -281,6 +388,12 @@ export function subscribeJob(
   return () => {
     closed = true
     if (timer !== null) globalThis.clearTimeout(timer)
-    ws?.close()
+    if (ws) {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onclose = null
+      ws.onerror = null
+      ws.close()
+    }
   }
 }

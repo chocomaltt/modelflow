@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from mfcore.schemas import Graph
-from ..jobs.manager import ValidationFailedError
+from ..jobs.manager import QueueFullError, ValidationFailedError
 
 router = APIRouter(tags=["jobs"])
 
@@ -26,6 +26,8 @@ async def create_job(graph: Graph, request: Request) -> dict[str, Any]:
     try:
         rec = await jm.submit_job(graph)
         return {"job_id": rec.id, "status": rec.status, "framework": rec.framework}
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except ValidationFailedError as exc:
         raise HTTPException(status_code=400, detail=exc.result.model_dump())
     except ValueError as exc:
@@ -72,6 +74,8 @@ async def export_job(job_id: str, req: ExportRequest, request: Request) -> dict[
     try:
         await jm.submit_export(job_id, req.model_dump())
         return {"status": "queued", "job_id": job_id}
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

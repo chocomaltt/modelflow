@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Database, Loader2, Trash2, UploadCloud } from 'lucide-react'
-import { api } from '../api'
+import { PREPARE_LIMITS, api, buildPrepareConfig, clampInt } from '../api'
 import { useStore } from '../store'
 import type { DatasetInfo, DatasetPreview, DatasetProfile } from '../types'
 
@@ -26,7 +26,9 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
   const [previewState, setPreviewState] = useState<{ key: string; data: DatasetPreview | null } | null>(null)
 
   const [selectedCsv, setSelectedCsv] = useState<string>(profile?.selected_csv ?? '')
-  const [target, setTarget] = useState<string>(profile?.suggested_target ?? '')
+  const [target, setTarget] = useState<string>(
+    profile?.suggested_target ?? profile?.columns?.[0]?.name ?? '',
+  )
   const [textCol, setTextCol] = useState<string>(profile?.suggested_text_col ?? '')
   const [task, setTask] = useState<'auto' | 'binary' | 'multiclass' | 'regression'>('auto')
   const [imgH, setImgH] = useState<string>(
@@ -68,7 +70,7 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
       const updated = await api.getDataset(activeDs.id, val)
       if (updated.profile) {
         setProfileOverride(updated.profile)
-        setTarget(updated.profile.suggested_target ?? '')
+        setTarget(updated.profile.suggested_target ?? updated.profile.columns?.[0]?.name ?? '')
         setTextCol(updated.profile.suggested_text_col ?? '')
       }
     } catch (err) {
@@ -78,32 +80,23 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
     }
   }
 
-  const parsePositiveInt = (raw: string, fallback: number): number => {
-    const n = parseInt(raw, 10)
-    return Number.isFinite(n) && n > 0 ? n : fallback
-  }
-
   const handlePrepare = async () => {
     if (!profile) return
     setPreparing(true)
     try {
-      const kind = profile.kind
-      const cfg: Record<string, unknown> = {
-        val_split: valSplit,
+      const cfg = buildPrepareConfig({
+        kind: profile.kind,
+        valSplit,
         task,
-      }
-      if (kind === 'image_folder' || kind === 'hf_image') {
-        cfg.image_size = [parsePositiveInt(imgH, 64), parsePositiveInt(imgW, 64)]
-        cfg.grayscale = grayscale
-      } else {
-        if (selectedCsv) cfg.selected_csv = selectedCsv
-        if (target) cfg.target = target
-        if (kind === 'text') {
-          if (textCol) cfg.text_column = textCol
-          cfg.max_len = parsePositiveInt(maxLen, 200)
-          cfg.vocab_size = parsePositiveInt(vocabSize, 20000)
-        }
-      }
+        selectedCsv,
+        target,
+        textColumn: textCol,
+        imgH,
+        imgW,
+        grayscale,
+        maxLen,
+        vocabSize,
+      })
       await api.prepareDataset(activeDs.id, cfg)
       await onRefresh()
       useStore.getState().scheduleValidate()
@@ -235,10 +228,22 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
                       <input
                         id={`max-len-${activeDs.id}`}
                         type="number"
-                        min={1}
+                        min={PREPARE_LIMITS.minMaxLen}
+                        max={PREPARE_LIMITS.maxMaxLen}
                         value={maxLen}
                         onChange={(e) => setMaxLen(e.target.value)}
-                        onBlur={() => setMaxLen(String(parsePositiveInt(maxLen, 200)))}
+                        onBlur={() =>
+                          setMaxLen(
+                            String(
+                              clampInt(
+                                maxLen,
+                                200,
+                                PREPARE_LIMITS.minMaxLen,
+                                PREPARE_LIMITS.maxMaxLen,
+                              ),
+                            ),
+                          )
+                        }
                         className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-mono"
                       />
                     </div>
@@ -249,10 +254,22 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
                       <input
                         id={`vocab-size-${activeDs.id}`}
                         type="number"
-                        min={1}
+                        min={PREPARE_LIMITS.minVocabSize}
+                        max={PREPARE_LIMITS.maxVocabSize}
                         value={vocabSize}
                         onChange={(e) => setVocabSize(e.target.value)}
-                        onBlur={() => setVocabSize(String(parsePositiveInt(vocabSize, 20000)))}
+                        onBlur={() =>
+                          setVocabSize(
+                            String(
+                              clampInt(
+                                vocabSize,
+                                20000,
+                                PREPARE_LIMITS.minVocabSize,
+                                PREPARE_LIMITS.maxVocabSize,
+                              ),
+                            ),
+                          )
+                        }
                         className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-mono"
                       />
                     </div>
@@ -272,10 +289,22 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
                   <input
                     id={`img-h-${activeDs.id}`}
                     type="number"
-                    min={1}
+                    min={PREPARE_LIMITS.minImageSize}
+                    max={PREPARE_LIMITS.maxImageSize}
                     value={imgH}
                     onChange={(e) => setImgH(e.target.value)}
-                    onBlur={() => setImgH(String(parsePositiveInt(imgH, 64)))}
+                    onBlur={() =>
+                      setImgH(
+                        String(
+                          clampInt(
+                            imgH,
+                            64,
+                            PREPARE_LIMITS.minImageSize,
+                            PREPARE_LIMITS.maxImageSize,
+                          ),
+                        ),
+                      )
+                    }
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-mono"
                   />
                 </div>
@@ -286,10 +315,22 @@ function PrepareAndPreview({ activeDs, onRefresh }: PrepareSectionProps) {
                   <input
                     id={`img-w-${activeDs.id}`}
                     type="number"
-                    min={1}
+                    min={PREPARE_LIMITS.minImageSize}
+                    max={PREPARE_LIMITS.maxImageSize}
                     value={imgW}
                     onChange={(e) => setImgW(e.target.value)}
-                    onBlur={() => setImgW(String(parsePositiveInt(imgW, 64)))}
+                    onBlur={() =>
+                      setImgW(
+                        String(
+                          clampInt(
+                            imgW,
+                            64,
+                            PREPARE_LIMITS.minImageSize,
+                            PREPARE_LIMITS.maxImageSize,
+                          ),
+                        ),
+                      )
+                    }
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-mono"
                   />
                 </div>
@@ -592,9 +633,12 @@ export function DatasetPanel({ nodeId, datasetId }: DatasetPanelProps) {
             <input
               value={hfRepo}
               onChange={(e) => setHfRepo(e.target.value)}
-              placeholder="Repo ID (e.g. scikit-learn/iris)"
+              placeholder="owner/repo (e.g. scikit-learn/iris)"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
             />
+            <div className="text-[10px] text-slate-500">
+              Use canonical owner/repo format (e.g. ylecun/mnist, stanfordnlp/imdb).
+            </div>
             <div className="grid grid-cols-2 gap-1.5">
               <input
                 value={hfConfig}

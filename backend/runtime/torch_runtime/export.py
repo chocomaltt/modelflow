@@ -10,6 +10,7 @@ import numpy as np
 
 from mfcore.exports import export_filename
 from ..common import (
+    chmod_private_file,
     compute_eval_metrics,
     emit,
     evaluate_onnx_file,
@@ -176,47 +177,61 @@ def run_torch_exports(
 
             elif fmt == "onnx":
                 base_onnx = job_dir / "_base_torch.onnx"
+                base_onnx_data = Path(f"{base_onnx}.data")
+                base_onnx.unlink(missing_ok=True)
+                base_onnx_data.unlink(missing_ok=True)
                 exported = False
                 try:
-                    batch_dim = torch.export.Dim("batch", min=1)
-                    torch.onnx.export(
-                        model_cpu,
-                        (ex2,),
-                        str(base_onnx),
-                        input_names=["input"],
-                        output_names=["output"],
-                        dynamic_shapes={"x": {0: batch_dim}},
-                        dynamo=True,
-                    )
-                    exported = True
-                except Exception as exc:
-                    warnings.append(f"dynamo ONNX export fell back to legacy exporter ({exc}).")
-                if not exported:
-                    torch.onnx.export(
-                        model_cpu,
-                        (ex2,),
-                        str(base_onnx),
-                        input_names=["input"],
-                        output_names=["output"],
-                        dynamic_axes={"input": {0: "batch"}, "output": {0: "batch"}},
-                        dynamo=False,
-                    )
-                qw = quantize_onnx_model(base_onnx, out_path, quant, x_train, meta)
-                warnings.extend(qw)
-                _, metric_val, ew = evaluate_onnx_file(out_path, x_val, y_val, meta)
-                warnings.extend(ew)
-                if base_onnx.exists() and base_onnx != out_path:
-                    base_onnx.unlink(missing_ok=True)
+                    try:
+                        batch_dim = torch.export.Dim("batch", min=1)
+                        torch.onnx.export(
+                            model_cpu,
+                            (ex2,),
+                            str(base_onnx),
+                            input_names=["input"],
+                            output_names=["output"],
+                            dynamic_shapes={"x": {0: batch_dim}},
+                            dynamo=True,
+                            external_data=False,
+                        )
+                        exported = True
+                    except Exception as exc:
+                        warnings.append(f"dynamo ONNX export fell back to legacy exporter ({exc}).")
+                    if not exported:
+                        base_onnx.unlink(missing_ok=True)
+                        base_onnx_data.unlink(missing_ok=True)
+                        torch.onnx.export(
+                            model_cpu,
+                            (ex2,),
+                            str(base_onnx),
+                            input_names=["input"],
+                            output_names=["output"],
+                            dynamic_axes={"input": {0: "batch"}, "output": {0: "batch"}},
+                            dynamo=False,
+                        )
+                    qw = quantize_onnx_model(base_onnx, out_path, quant, x_train, meta)
+                    warnings.extend(qw)
+                    _, metric_val, ew = evaluate_onnx_file(out_path, x_val, y_val, meta)
+                    warnings.extend(ew)
+                finally:
+                    if base_onnx != out_path:
+                        base_onnx.unlink(missing_ok=True)
+                    base_onnx_data.unlink(missing_ok=True)
             else:
                 raise ValueError(f"Unsupported PyTorch export format {fmt!r}")
 
-            size_bytes = out_path.stat().st_size if out_path.exists() else 0
+            if out_path.exists():
+                chmod_private_file(out_path)
+                size_bytes = out_path.stat().st_size
+            else:
+                size_bytes = 0
         except Exception as exc:
             err_msg = str(exc)
             warnings.append(f"Export failed: {exc}")
             # Never leave a corrupt/partial artifact downloadable on export failure
             if out_path != baseline_path and out_path.exists():
                 out_path.unlink(missing_ok=True)
+            Path(f"{out_path}.data").unlink(missing_ok=True)
             size_bytes = 0
 
         rec = {

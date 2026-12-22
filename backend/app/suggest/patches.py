@@ -28,6 +28,9 @@ def _new_edge_id(existing: set[str]) -> str:
             return cand
 
 
+_SINGLETON_NODE_TYPES = ("Dataset", "Output", "Trainer")
+
+
 def validate_fix_op(fix: FixOp, graph: Graph, framework: str = "tensorflow") -> bool:
     node_ids = {n.id for n in graph.nodes}
     if fix.op == "set_param":
@@ -42,8 +45,11 @@ def validate_fix_op(fix: FixOp, graph: Graph, framework: str = "tensorflow") -> 
     if fix.op == "insert_after":
         if not fix.node_id or fix.node_id not in node_ids or not fix.layer_type:
             return False
+        node = next(n for n in graph.nodes if n.id == fix.node_id)
+        if node.type in ("Output", "Trainer"):
+            return False
         spec = LAYER_BY_TYPE.get(fix.layer_type)
-        return bool(spec and framework in spec["frameworks"] and fix.layer_type not in ("Dataset", "Output", "Trainer"))
+        return bool(spec and framework in spec["frameworks"] and fix.layer_type not in _SINGLETON_NODE_TYPES)
     if fix.op == "insert_between":
         if not fix.source_id or not fix.target_id or not fix.layer_type:
             return False
@@ -52,9 +58,12 @@ def validate_fix_op(fix: FixOp, graph: Graph, framework: str = "tensorflow") -> 
         if not any(e.source == fix.source_id and e.target == fix.target_id for e in graph.edges):
             return False
         spec = LAYER_BY_TYPE.get(fix.layer_type)
-        return bool(spec and framework in spec["frameworks"] and fix.layer_type not in ("Dataset", "Output", "Trainer"))
+        return bool(spec and framework in spec["frameworks"] and fix.layer_type not in _SINGLETON_NODE_TYPES)
     if fix.op == "replace_node":
         if not fix.node_id or fix.node_id not in node_ids or not fix.layer_type:
+            return False
+        node = next(n for n in graph.nodes if n.id == fix.node_id)
+        if node.type in _SINGLETON_NODE_TYPES or fix.layer_type in _SINGLETON_NODE_TYPES:
             return False
         spec = LAYER_BY_TYPE.get(fix.layer_type)
         return bool(spec and framework in spec["frameworks"])
@@ -62,7 +71,7 @@ def validate_fix_op(fix: FixOp, graph: Graph, framework: str = "tensorflow") -> 
         if not fix.node_id or fix.node_id not in node_ids:
             return False
         node = next(n for n in graph.nodes if n.id == fix.node_id)
-        return node.type not in ("Dataset", "Output", "Trainer")
+        return node.type not in _SINGLETON_NODE_TYPES
     if fix.op == "apply_template":
         return bool(fix.template and any(t["name"] == fix.template for t in TEMPLATE_LIST))
     return False
@@ -104,6 +113,11 @@ def apply_fix(
     if fix.op == "insert_after":
         if not fix.node_id or fix.node_id not in node_ids or not fix.layer_type:
             raise ValueError("insert_after requires valid node_id and layer_type")
+        target_node = next(n for n in nodes if n.id == fix.node_id)
+        if target_node.type in ("Output", "Trainer"):
+            raise ValueError(f"Cannot insert a layer after {target_node.type} node")
+        if fix.layer_type in _SINGLETON_NODE_TYPES:
+            raise ValueError(f"Cannot insert singleton node type {fix.layer_type!r}")
         nid = _new_node_id(node_ids)
         params = {**default_params(fix.layer_type), **(fix.params or {})}
         new_node = Node(id=nid, type=fix.layer_type, params=params)
@@ -122,6 +136,8 @@ def apply_fix(
     if fix.op == "insert_between":
         if not fix.source_id or not fix.target_id or not fix.layer_type:
             raise ValueError("insert_between requires source_id, target_id, and layer_type")
+        if fix.layer_type in _SINGLETON_NODE_TYPES:
+            raise ValueError(f"Cannot insert singleton node type {fix.layer_type!r}")
         nid = _new_node_id(node_ids)
         params = {**default_params(fix.layer_type), **(fix.params or {})}
         nodes.append(Node(id=nid, type=fix.layer_type, params=params))
@@ -139,8 +155,12 @@ def apply_fix(
     if fix.op == "replace_node":
         if not fix.node_id or not fix.layer_type:
             raise ValueError("replace_node requires node_id and layer_type")
+        if fix.layer_type in _SINGLETON_NODE_TYPES:
+            raise ValueError(f"Cannot replace node with {fix.layer_type}")
         for n in nodes:
             if n.id == fix.node_id:
+                if n.type in _SINGLETON_NODE_TYPES:
+                    raise ValueError(f"Cannot replace {n.type} node")
                 n.type = fix.layer_type
                 n.params = {**default_params(fix.layer_type), **(fix.params or {})}
                 return Graph(version=graph.version, nodes=nodes, edges=edges)
@@ -149,6 +169,9 @@ def apply_fix(
     if fix.op == "remove_node":
         if not fix.node_id or fix.node_id not in node_ids:
             raise ValueError(f"Node {fix.node_id!r} not found")
+        target_node = next(n for n in nodes if n.id == fix.node_id)
+        if target_node.type in _SINGLETON_NODE_TYPES:
+            raise ValueError(f"Cannot remove {target_node.type} node")
         inc = [e for e in edges if e.target == fix.node_id]
         out = [e for e in edges if e.source == fix.node_id]
         kept_edges = [e for e in edges if e.target != fix.node_id and e.source != fix.node_id]

@@ -94,6 +94,8 @@ def profile_dataset(raw_dir: Path, selected_csv: str | None = None) -> dict[str,
     hf_npz = raw_dir / "hf_dataset.npz"
     hf_meta = raw_dir / "hf_meta.json"
     if hf_npz.exists() and hf_meta.exists():
+        if selected_csv is not None:
+            raise ValueError(f"Selected CSV {selected_csv!r} is not valid for an image dataset.")
         hm = json.loads(hf_meta.read_text(encoding="utf-8"))
         return {
             "kind": "hf_image",
@@ -107,6 +109,11 @@ def profile_dataset(raw_dir: Path, selected_csv: str | None = None) -> dict[str,
     # Check CSV files first if selected_csv is given, otherwise check image folders vs CSV
     csv_files = _find_csv_files(raw_dir)
     img_info = _find_image_root(raw_dir)
+
+    if selected_csv is not None and selected_csv not in csv_files:
+        raise ValueError(
+            f"Selected CSV {selected_csv!r} not found in dataset. Available CSV files: {csv_files}"
+        )
 
     if img_info and (not csv_files or selected_csv is None):
         # If both exist, prefer image folder if > 10 images
@@ -128,7 +135,7 @@ def profile_dataset(raw_dir: Path, selected_csv: str | None = None) -> dict[str,
     if not csv_files:
         raise ValueError("No supported CSV or image-folder data found in dataset.")
 
-    chosen = selected_csv if (selected_csv and selected_csv in csv_files) else csv_files[0]
+    chosen = selected_csv if selected_csv is not None else csv_files[0]
     csv_path = raw_dir / chosen
     sep = "\t" if csv_path.suffix.lower() == ".tsv" else ","
     df = pd.read_csv(csv_path, sep=sep, nrows=200_001)

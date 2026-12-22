@@ -77,7 +77,7 @@ export function TrainingDrawer() {
   const statusColor =
     status === 'done'
       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-      : status === 'error'
+      : status === 'error' || status === 'failed'
         ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
         : status === 'stopped'
           ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
@@ -136,7 +136,7 @@ export function TrainingDrawer() {
 
       {open && (
         <div className="flex-1 overflow-auto p-3">
-          {jobError && status === 'error' && (
+          {jobError && (status === 'error' || status === 'failed') && (
             <div className="mb-2 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
               <span className="break-words">{jobError}</span>

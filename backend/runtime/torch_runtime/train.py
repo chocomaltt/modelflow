@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from ..common import compute_eval_metrics, emit, load_job_and_data, should_stop
+from ..common import _sanitize_json, chmod_private_file, compute_eval_metrics, emit, load_job_and_data, should_stop
 
 
 def _make_optimizer(model: Any, opt_id: str, lr: float, params: dict[str, Any]):
@@ -298,15 +298,21 @@ def run_torch_training(job_dir: Path) -> tuple[Any, dict[str, float], Path, dict
         y_pred = np.concatenate(preds_all, axis=0)
 
     eval_metrics, cm = compute_eval_metrics(y_val, y_pred, meta)
-    (job_dir / "history.json").write_text(
-        json.dumps({"epochs": history_epochs}, indent=2),
+    eval_metrics = _sanitize_json(eval_metrics)
+    hist_p = job_dir / "history.json"
+    hist_p.write_text(
+        json.dumps(_sanitize_json({"epochs": history_epochs}), indent=2, allow_nan=False),
         encoding="utf-8",
     )
-    (job_dir / "eval.json").write_text(
-        json.dumps({"metrics": eval_metrics, "confusion_matrix": cm}, indent=2),
+    chmod_private_file(hist_p)
+    eval_p = job_dir / "eval.json"
+    eval_p.write_text(
+        json.dumps(_sanitize_json({"metrics": eval_metrics, "confusion_matrix": cm}), indent=2, allow_nan=False),
         encoding="utf-8",
     )
+    chmod_private_file(eval_p)
 
     baseline_path = job_dir / "model_state.pt"
     torch.save(model_cpu.state_dict(), baseline_path)
+    chmod_private_file(baseline_path)
     return model_cpu, eval_metrics, baseline_path, meta, data

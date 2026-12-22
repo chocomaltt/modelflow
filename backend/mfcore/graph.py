@@ -5,7 +5,7 @@ from typing import Any
 
 from .catalog import LAYER_BY_TYPE
 from .schemas import DatasetMeta, Graph, Node, NodeValidation, ValidationResult
-from .shapes import infer_node, resolve_auto_config, validate_trainer_params
+from .shapes import get_max_total_params, infer_node, resolve_auto_config, validate_trainer_params
 
 
 def analyze_topology(graph: Graph) -> tuple[list[str], list[str], dict[str, list[str]], dict[str, list[str]]]:
@@ -207,6 +207,12 @@ def validate_graph(
             )
             node_vals[nid].errors.extend(t_errs)
             node_vals[nid].warnings.extend(t_warns)
+
+    max_total_params = get_max_total_params()
+    if total_params > max_total_params:
+        global_errors.append(
+            f"Model exceeds maximum allowed total parameters ({total_params:,} > {max_total_params:,})."
+        )
 
     has_node_errors = any(len(nv.errors) > 0 for nv in node_vals.values())
     valid = (len(global_errors) == 0) and (not has_node_errors) and (meta is not None)

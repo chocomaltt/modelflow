@@ -159,3 +159,130 @@ def test_torch_run_job_exports_and_train_py(tmp_path: Path):
 
     subprocess.run([sys.executable, "train.py"], cwd=run_dir, env=full_env, check=True, capture_output=True, text=True)
     assert (run_dir / "model_state.pt").exists()
+
+
+def test_torch_onnx_portable_single_file_and_bundle_requirements_cpu(tmp_path: Path):
+    import zipfile
+    import numpy as np
+    import onnxruntime as ort
+
+    cap = {"pytorch": detect_pytorch()}
+    assert cap["pytorch"]["available"]
+    assert "onnx" in cap["pytorch"]["formats"]
+
+    npz_path, meta = make_iris_npz(tmp_path, n_features=16)
+    onnx_quants = cap["pytorch"]["formats"]["onnx"]
+    exports = [{"format": "onnx", "quantization": q, "options": {}} for q in onnx_quants]
+    g = chain_graph(
+        [
+            ("d", "Dataset", {"dataset_id": meta.dataset_id}),
+            ("h1", "Dense", {"units": 64, "activation": "relu"}),
+            ("h2", "Dense", {"units": 32, "activation": "relu"}),
+            ("out", "Output", {}),
+            ("tr", "Trainer", {}),
+        ],
+        framework="pytorch",
+        exports=exports,
+        epochs=1,
+    )
+
+    job_dir = tmp_path / "pt_onnx_cpu_job"
+    write_job_dir(job_dir, g, meta, npz_path, capabilities=cap)
+
+    full_env = os.environ.copy()
+    full_env["PYTHONPATH"] = str(BACKEND_DIR)
+    proc = subprocess.run(
+        [sys.executable, "-m", "runtime.run_job", str(job_dir)],
+        cwd=BACKEND_DIR,
+        env=full_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"run_job failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    # No sidecar or temporary base ONNX files remain in job_dir
+    assert not (job_dir / "_base_torch.onnx").exists()
+    assert not (job_dir / "_base_torch.onnx.data").exists()
+    assert not list(job_dir.glob("*.onnx.data")), f"Unexpected sidecars: {list(job_dir.glob('*.onnx.data'))}"
+
+    exp_records = json.loads((job_dir / "exports.json").read_text(encoding="utf-8"))
+    assert len(exp_records) == len(exports)
+    for r in exp_records:
+        assert r["error"] is None, f"ONNX {r['quantization']} failed: {r['error']}"
+        assert (job_dir / r["file"]).exists()
+        assert r["size_bytes"] == (job_dir / r["file"]).stat().st_size
+
+    rec = next(r for r in exp_records if r["format"] == "onnx" and r["quantization"] == "none")
+    model_onnx = job_dir / rec["file"]
+    # Size accurately includes inlined model weights (> 3,000 float32 params => > 12 KB)
+    assert rec["size_bytes"] == model_onnx.stat().st_size
+    assert rec["size_bytes"] > 10_000
+
+    # Copy ONLY model.onnx to an isolated temp directory (no sidecar) and run CPU inference
+    isolated_dir = tmp_path / "isolated_onnx"
+    isolated_dir.mkdir()
+    isolated_model = isolated_dir / model_onnx.name
+    shutil.copy2(model_onnx, isolated_model)
+
+    raw = np.load(npz_path)
+    x_sample = raw["x_val"][:4].astype(np.float32)
+    sess = ort.InferenceSession(str(isolated_model), providers=["CPUExecutionProvider"])
+    inp_name = sess.get_inputs()[0].name
+    out = sess.run(None, {inp_name: x_sample})[0]
+    assert out.shape == (4, 3)
+    assert np.all(np.isfinite(out))
+
+    # Verify bundle.zip requirements.txt includes torch and excludes pytest
+    with zipfile.ZipFile(job_dir / "bundle.zip", "r") as zf:
+        req_text = zf.read("requirements.txt").decode("utf-8")
+    pkgs = [
+        ln.strip().split("[")[0].split("=")[0].split(">")[0].split("<")[0].strip().lower()
+        for ln in req_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert "torch" in pkgs
+    assert "pytest" not in pkgs
+
+
+def test_torch_training_sanitizes_nan_inf_history_and_eval_cpu(tmp_path: Path, monkeypatch):
+    import runtime.torch_runtime.train as pt_train
+
+    npz_path, meta = make_iris_npz(tmp_path, n_features=8)
+    g = chain_graph(
+        [
+            ("d", "Dataset", {"dataset_id": meta.dataset_id}),
+            ("h1", "Dense", {"units": 8, "activation": "relu"}),
+            ("out", "Output", {}),
+            ("tr", "Trainer", {}),
+        ],
+        framework="pytorch",
+        exports=[{"format": "pt_state_dict", "quantization": "none", "options": {}}],
+        epochs=1,
+    )
+    job_dir = tmp_path / "pt_nan_job"
+    write_job_dir(job_dir, g, meta, npz_path)
+
+    monkeypatch.setattr(
+        pt_train,
+        "compute_eval_metrics",
+        lambda *_args, **_kwargs: ({"accuracy": float("nan"), "loss": float("inf")}, None),
+    )
+    monkeypatch.setattr(
+        pt_train,
+        "_batch_metric",
+        lambda *_args, **_kwargs: {"accuracy": float("-inf")},
+    )
+
+    _, eval_metrics, _, _, _ = pt_train.run_torch_training(job_dir)
+    assert eval_metrics == {"accuracy": None, "loss": None}
+
+    for fname in ("history.json", "eval.json"):
+        text = (job_dir / fname).read_text(encoding="utf-8")
+        assert "NaN" not in text and "Infinity" not in text
+        json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+
+    eval_data = json.loads((job_dir / "eval.json").read_text(encoding="utf-8"))
+    assert eval_data["metrics"] == {"accuracy": None, "loss": None}
+    hist_data = json.loads((job_dir / "history.json").read_text(encoding="utf-8"))
+    assert hist_data["epochs"][0]["logs"]["accuracy"] is None
+    assert hist_data["epochs"][0]["logs"]["val_accuracy"] is None

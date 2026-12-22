@@ -14,8 +14,11 @@ import {
   type IsValidConnection,
   type NodeChangeset,
   type NodeTypes,
+  type OnBeforeDelete,
 } from '@xyflow/react'
 import {
+  SINGLETON_NODE_TYPES,
+  filterDeletableElements,
   findEdgeAtPoint,
   fromFlow,
   isValidMFConnection,
@@ -35,8 +38,6 @@ const nodeTypes: NodeTypes = {
 const edgeTypes: EdgeTypes = {
   insertable: InsertableEdge as unknown as EdgeTypes[string],
 }
-
-const SINGLETON_TYPES = new Set(['Dataset', 'Output', 'Trainer'])
 
 function CanvasInner() {
   const { screenToFlowPosition, fitView } = useReactFlow<FlowNode, FlowEdge>()
@@ -161,7 +162,7 @@ function CanvasInner() {
       if (hasRemove) {
         const blockedSingletons = prevNodes.filter(
           (p) =>
-            SINGLETON_TYPES.has(p.data.mfType) && !nextNodes.some((n) => n.id === p.id),
+            SINGLETON_NODE_TYPES.has(p.data.mfType) && !nextNodes.some((n) => n.id === p.id),
         )
         if (blockedSingletons.length > 0) {
           nextNodes = [...nextNodes, ...blockedSingletons]
@@ -194,6 +195,25 @@ function CanvasInner() {
       }
     },
     [selectNode, setGraph, setGraphSilently, pushToast],
+  )
+
+  const onBeforeDelete = useCallback<OnBeforeDelete<FlowNode, FlowEdge>>(
+    async ({ nodes, edges }) => {
+      const {
+        nodes: allowedNodes,
+        edges: allowedEdges,
+        blockedSingletons,
+      } = filterDeletableElements(nodes, edges, rfNodesRef.current)
+      if (blockedSingletons.length > 0) {
+        const names = blockedSingletons.map((n) => n.data.mfType).join(', ')
+        pushToast(
+          'warning',
+          `Cannot delete required ${names} node${blockedSingletons.length > 1 ? 's' : ''}.`,
+        )
+      }
+      return { nodes: allowedNodes, edges: allowedEdges }
+    },
+    [pushToast],
   )
 
   const onEdgesChange = useCallback(
@@ -276,13 +296,13 @@ function CanvasInner() {
       const targetEdge = dropEdgeId
       setDropEdgeId(null)
       if (!layerType) return
-      if (targetEdge && !SINGLETON_TYPES.has(layerType)) {
+      if (targetEdge && !SINGLETON_NODE_TYPES.has(layerType)) {
         insertNodeOnEdge(targetEdge, layerType)
         return
       }
       const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY })
       const hit = findEdgeAtPoint(rfNodesRef.current, rfEdgesRef.current, pos, 44)
-      if (hit && !SINGLETON_TYPES.has(layerType)) {
+      if (hit && !SINGLETON_NODE_TYPES.has(layerType)) {
         insertNodeOnEdge(hit, layerType)
         return
       }
@@ -311,6 +331,7 @@ function CanvasInner() {
         edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        onBeforeDelete={onBeforeDelete}
         onConnect={onConnect}
         onNodeDragStart={onNodeDragStart}
         onSelectionDragStart={onNodeDragStart}

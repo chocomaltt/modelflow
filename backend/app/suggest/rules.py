@@ -377,7 +377,8 @@ def analyze_suggestions(
                 )
             )
 
-        exports = trainer.params.get("exports") or []
+        raw_exports = trainer.params.get("exports")
+        exports = raw_exports if isinstance(raw_exports, list) else []
         has_conv = any(n.type in ("Conv1D", "Conv2D") for n in graph.nodes)
         has_dense_or_emb = any(n.type in ("Dense", "Embedding") for n in graph.nodes)
         for exp in exports:

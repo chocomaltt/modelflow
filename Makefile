@@ -40,7 +40,7 @@ test-torch:
 	cd backend && PYTHONPATH=$(ROOT)/backend $(TORCH_PY) -m pytest tests/torch -q
 
 test-web:
-	cd frontend && npx tsc --noEmit && npx vitest run
+	cd frontend && npx tsc -b --noEmit && npm run lint && npx vitest run
 
 test: test-api test-tf test-torch test-web
 

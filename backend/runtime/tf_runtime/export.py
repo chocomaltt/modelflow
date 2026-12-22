@@ -9,6 +9,7 @@ import numpy as np
 
 from mfcore.exports import export_filename
 from ..common import (
+    chmod_private_file,
     compute_eval_metrics,
     emit,
     evaluate_onnx_file,
@@ -202,7 +203,7 @@ def run_tf_exports(
     if keras.mixed_precision.global_policy().name == "mixed_float16":
         keras.mixed_precision.set_global_policy("float32")
         try:
-            clean_model = keras.models.load_model(baseline_path)
+            clean_model = keras.models.load_model(baseline_path, safe_mode=True)
         except Exception:
             clean_model = model
 
@@ -232,17 +233,17 @@ def run_tf_exports(
                         warnings.append(
                             "Keras model.quantize('int8') only quantizes Dense/Embedding layers; none found."
                         )
-                    q_model = keras.models.load_model(baseline_path)
+                    q_model = keras.models.load_model(baseline_path, safe_mode=True)
                     q_model.quantize("int8")
                     q_model.save(out_path)
-                    reloaded = keras.models.load_model(out_path)
+                    reloaded = keras.models.load_model(out_path, safe_mode=True)
                     _, metric_val = _eval_keras_model(reloaded, x_val, y_val, meta)
                 else:
                     raise ValueError(f"Unsupported keras quantization {quant!r}")
 
             elif fmt == "h5":
                 clean_model.save(out_path)
-                reloaded = keras.models.load_model(out_path)
+                reloaded = keras.models.load_model(out_path, safe_mode=True)
                 _, metric_val = _eval_keras_model(reloaded, x_val, y_val, meta)
 
             elif fmt == "savedmodel":
@@ -279,29 +280,40 @@ def run_tf_exports(
 
             elif fmt == "onnx":
                 base_onnx = job_dir / "_base_tf.onnx"
+                base_onnx_data = Path(f"{base_onnx}.data")
+                base_onnx.unlink(missing_ok=True)
+                base_onnx_data.unlink(missing_ok=True)
                 try:
-                    clean_model.export(str(base_onnx), format="onnx")
-                except Exception:
-                    import tf2onnx
-                    inp_dtype = tf.int32 if meta.get("input_dtype") == "int32" else tf.float32
-                    sig = [tf.TensorSpec([None, *meta["input_shape"]], inp_dtype, name="input")]
-                    tf2onnx.convert.from_keras(clean_model, input_signature=sig, output_path=str(base_onnx))
-                qw = quantize_onnx_model(base_onnx, out_path, quant, x_train, meta)
-                warnings.extend(qw)
-                _, metric_val, ew = evaluate_onnx_file(out_path, x_val, y_val, meta)
-                warnings.extend(ew)
-                if base_onnx.exists() and base_onnx != out_path:
-                    base_onnx.unlink(missing_ok=True)
+                    try:
+                        clean_model.export(str(base_onnx), format="onnx")
+                    except Exception:
+                        import tf2onnx
+                        inp_dtype = tf.int32 if meta.get("input_dtype") == "int32" else tf.float32
+                        sig = [tf.TensorSpec([None, *meta["input_shape"]], inp_dtype, name="input")]
+                        tf2onnx.convert.from_keras(clean_model, input_signature=sig, output_path=str(base_onnx))
+                    qw = quantize_onnx_model(base_onnx, out_path, quant, x_train, meta)
+                    warnings.extend(qw)
+                    _, metric_val, ew = evaluate_onnx_file(out_path, x_val, y_val, meta)
+                    warnings.extend(ew)
+                finally:
+                    if base_onnx != out_path:
+                        base_onnx.unlink(missing_ok=True)
+                    base_onnx_data.unlink(missing_ok=True)
             else:
                 raise ValueError(f"Unsupported TensorFlow export format {fmt!r}")
 
-            size_bytes = out_path.stat().st_size if out_path.exists() else 0
+            if out_path.exists():
+                chmod_private_file(out_path)
+                size_bytes = out_path.stat().st_size
+            else:
+                size_bytes = 0
         except Exception as exc:
             err_msg = str(exc)
             warnings.append(f"Export failed: {exc}")
             # Never leave a corrupt/partial artifact downloadable on export failure
             if out_path != baseline_path and out_path.exists():
                 out_path.unlink(missing_ok=True)
+            Path(f"{out_path}.data").unlink(missing_ok=True)
             size_bytes = 0
 
         rec = {

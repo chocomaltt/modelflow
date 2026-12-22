@@ -164,6 +164,21 @@ export interface DatasetInfo {
   meta?: DatasetMeta | null
 }
 
+export interface PrepareConfig {
+  selected_csv?: string
+  target?: string
+  features?: string[]
+  task?: 'auto' | TaskType
+  mode?: 'tabular' | 'text'
+  text_column?: string
+  val_split?: number
+  seed?: number
+  image_size?: [number, number]
+  grayscale?: boolean
+  vocab_size?: number
+  max_len?: number
+}
+
 export interface DatasetPreview {
   kind: string
   columns?: string[]

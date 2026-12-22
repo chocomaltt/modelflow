@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import shutil
+import signal
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,7 +17,19 @@ from mfcore.graph import validate_graph
 from mfcore.jobspec import write_job_dir
 from mfcore.schemas import DatasetMeta, Graph, ValidationResult
 
-from ..config import BACKEND_DIR, DATASETS_DIR, DEBUG, JOBS_DIR, TF_PYTHON, TORCH_PYTHON
+from ..config import (
+    BACKEND_DIR,
+    DATASETS_DIR,
+    DEBUG,
+    EXPORT_TIMEOUT_SEC,
+    JOBS_DIR,
+    MAX_QUEUED_JOBS,
+    TF_PYTHON,
+    TORCH_PYTHON,
+    TRAIN_TIMEOUT_SEC,
+    chmod_private_file,
+    ensure_data_subdir,
+)
 from ..datasets.registry import dataset_dir
 
 MAX_STORED_EVENTS = 2000
@@ -32,6 +47,7 @@ _WORKER_ENV_ALLOWLIST = (
     "TMP",
     "TF_CPP_MIN_LOG_LEVEL",
     "VIRTUAL_ENV",
+    "MODELFLOW_DATA_DIR",
 )
 _WORKER_ENV_PREFIXES = ("CUDA_", "NVIDIA_", "CUDNN_", "TF_", "XLA_", "OMP_", "MKL_")
 
@@ -59,6 +75,7 @@ class JobRecord:
     events: list[dict[str, Any]] = field(default_factory=list)
     subscribers: set[asyncio.Queue] = field(default_factory=set)
     stop_requested: bool = False
+    export_stop_requested: bool = False
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     export_in_progress: bool = False
@@ -72,9 +89,29 @@ class ValidationFailedError(ValueError):
         super().__init__("Graph validation failed")
 
 
+class QueueFullError(RuntimeError):
+    pass
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.write_text(
+        json.dumps(_sanitize_json_value(payload), indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+    chmod_private_file(tmp)
     os.replace(tmp, path)
 
 
@@ -105,14 +142,69 @@ class JobManager:
         self,
         tf_python: str | None = None,
         torch_python: str | None = None,
+        export_timeout_sec: float | None = None,
+        train_timeout_sec: float | None = None,
+        max_queued_jobs: int | None = None,
     ) -> None:
         self.tf_python = tf_python or TF_PYTHON
         self.torch_python = torch_python or TORCH_PYTHON
+        self._export_timeout_sec = export_timeout_sec
+        self._train_timeout_sec = train_timeout_sec
+        eff_max = max_queued_jobs if max_queued_jobs is not None else MAX_QUEUED_JOBS
+        self.max_queued_jobs = max(1, int(eff_max))
         self.capabilities: dict[str, dict[str, Any]] = {}
         self._cap_task: asyncio.Task | None = None
         self.jobs: dict[str, JobRecord] = {}
-        self._queue: asyncio.Queue[tuple[str, dict[str, Any] | None]] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[str, dict[str, Any] | None]] = asyncio.Queue(
+            maxsize=self.max_queued_jobs
+        )
         self._worker_task: asyncio.Task | None = None
+
+    @staticmethod
+    def _signal_process(proc: asyncio.subprocess.Process, sig: int) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            if os.name == "posix" and proc.pid:
+                os.killpg(proc.pid, sig)
+                return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+
+    async def _terminate_and_reap(
+        self,
+        proc: asyncio.subprocess.Process,
+        grace_sec: float = 5.0,
+    ) -> int:
+        if proc.returncode is None:
+            self._signal_process(proc, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=grace_sec)
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    self._signal_process(proc, signal.SIGKILL)
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return proc.returncode if proc.returncode is not None else -1
+
+    def _effective_timeout(self, is_export: bool) -> float | None:
+        raw = (
+            self._export_timeout_sec if self._export_timeout_sec is not None else EXPORT_TIMEOUT_SEC
+        ) if is_export else (
+            self._train_timeout_sec if self._train_timeout_sec is not None else TRAIN_TIMEOUT_SEC
+        )
+        return raw if raw is not None and raw > 0 else None
 
     def _persist_status(self, rec: JobRecord) -> None:
         try:
@@ -169,7 +261,7 @@ class JobManager:
                 continue
 
     async def start(self) -> None:
-        JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        ensure_data_subdir(JOBS_DIR)
         self._rehydrate_jobs()
         self._cap_task = asyncio.create_task(self.probe_capabilities())
         self._worker_task = asyncio.create_task(self._worker_loop())
@@ -189,22 +281,16 @@ class JobManager:
                 pass
         # Terminate any active training/export subprocesses so GPU VRAM isn't orphaned
         for rec in list(self.jobs.values()):
+            if rec._escalate_task is not None and not rec._escalate_task.done():
+                rec._escalate_task.cancel()
+                try:
+                    await rec._escalate_task
+                except asyncio.CancelledError:
+                    pass
+                rec._escalate_task = None
             proc = rec.process
             if proc is not None and proc.returncode is None:
-                try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                except Exception:
-                    pass
+                await self._terminate_and_reap(proc, grace_sec=5.0)
                 if rec.status == "running":
                     rec.status = "stopped"
                     self._persist_status(rec)
@@ -269,6 +355,7 @@ class JobManager:
         return await self.probe_capabilities()
 
     def _emit(self, rec: JobRecord, event: dict[str, Any]) -> None:
+        event = _sanitize_json_value(event)
         rec.events.append(event)
         if len(rec.events) > MAX_STORED_EVENTS:
             # Drop oldest 'batch' event first so status/epoch/export/done/error are preserved
@@ -302,6 +389,10 @@ class JobManager:
         if not val.valid or meta is None or npz_path is None:
             raise ValidationFailedError(val)
 
+        if self._queue.full():
+            raise QueueFullError(f"Job queue is full (max {self.max_queued_jobs} queued jobs). Try again later.")
+
+        ensure_data_subdir(JOBS_DIR)
         while True:
             job_id = f"job_{uuid.uuid4().hex[:8]}"
             job_dir = JOBS_DIR / job_id
@@ -322,7 +413,14 @@ class JobManager:
         self.jobs[job_id] = rec
         self._persist_status(rec)
         self._emit(rec, {"type": "status", "status": "queued", "message": "Job queued."})
-        await self._queue.put((job_id, None))
+        try:
+            self._queue.put_nowait((job_id, None))
+        except asyncio.QueueFull as exc:
+            self.jobs.pop(job_id, None)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise QueueFullError(
+                f"Job queue is full (max {self.max_queued_jobs} queued jobs). Try again later."
+            ) from exc
         return rec
 
     async def submit_export(self, job_id: str, spec: dict[str, Any]) -> None:
@@ -351,27 +449,51 @@ class JobManager:
         key = (fmt, quant)
         if key in rec.pending_exports:
             raise ValueError(f"Export {fmt} ({quant}) is already queued or running for job {job_id!r}.")
+        if self._queue.full():
+            raise QueueFullError(f"Job queue is full (max {self.max_queued_jobs} queued jobs). Try again later.")
         rec.pending_exports.add(key)
-        await self._queue.put((job_id, spec))
+        try:
+            self._queue.put_nowait((job_id, spec))
+        except asyncio.QueueFull as exc:
+            rec.pending_exports.discard(key)
+            raise QueueFullError(
+                f"Job queue is full (max {self.max_queued_jobs} queued jobs). Try again later."
+            ) from exc
 
     async def stop_job(self, job_id: str) -> JobRecord:
         rec = self.jobs.get(job_id)
         if rec is None:
             raise FileNotFoundError(f"Job {job_id!r} not found")
-        rec.stop_requested = True
         if rec.status == "queued":
+            rec.stop_requested = True
             rec.status = "stopped"
             self._persist_status(rec)
             self._emit(rec, {"type": "status", "status": "stopped", "message": "Queued job cancelled."})
             return rec
         if rec.status == "running":
+            rec.stop_requested = True
             try:
-                (rec.job_dir / "STOP").write_text("stop", encoding="utf-8")
+                stop_p = rec.job_dir / "STOP"
+                stop_p.write_text("stop", encoding="utf-8")
+                chmod_private_file(stop_p)
             except OSError:
                 pass
             self._emit(rec, {"type": "log", "message": "Stop signal sent to training worker."})
             if rec._escalate_task is None or rec._escalate_task.done():
                 rec._escalate_task = asyncio.create_task(self._escalate_stop(rec))
+            return rec
+        if rec.export_in_progress:
+            rec.export_stop_requested = True
+            self._emit(rec, {"type": "log", "message": "Stop signal sent to export worker."})
+            proc = rec.process
+            if proc is not None and proc.returncode is None:
+                self._signal_process(proc, signal.SIGTERM)
+            if rec._escalate_task is None or rec._escalate_task.done():
+                timeout_sec = self._effective_timeout(is_export=True)
+                grace = min(5.0, max(0.5, timeout_sec)) if timeout_sec is not None else 5.0
+                rec._escalate_task = asyncio.create_task(self._escalate_export_stop(rec, grace_sec=grace))
+            return rec
+        # Idle finished job: do not mutate stop_requested
         return rec
 
     async def _escalate_stop(self, rec: JobRecord) -> None:
@@ -384,22 +506,29 @@ class JobManager:
         except asyncio.TimeoutError:
             pass
         if proc.returncode is None:
-            try:
-                proc.terminate()
-                self._emit(rec, {"type": "log", "message": "Sent SIGTERM to training worker."})
-            except ProcessLookupError:
-                return
+            self._signal_process(proc, signal.SIGTERM)
+            self._emit(rec, {"type": "log", "message": "Sent SIGTERM to training worker."})
             try:
                 await asyncio.wait_for(proc.wait(), timeout=30.0)
                 return
             except asyncio.TimeoutError:
                 pass
         if proc.returncode is None:
-            try:
-                proc.kill()
-                self._emit(rec, {"type": "log", "message": "Force killed training worker."})
-            except ProcessLookupError:
-                return
+            self._signal_process(proc, signal.SIGKILL)
+            self._emit(rec, {"type": "log", "message": "Force killed training worker."})
+
+    async def _escalate_export_stop(self, rec: JobRecord, grace_sec: float = 5.0) -> None:
+        proc = rec.process
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace_sec)
+            return
+        except asyncio.TimeoutError:
+            pass
+        if proc.returncode is None:
+            self._signal_process(proc, signal.SIGKILL)
+            self._emit(rec, {"type": "log", "message": "Force killed export worker."})
 
     def subscribe(self, job_id: str) -> tuple[list[dict[str, Any]], asyncio.Queue]:
         rec = self.jobs.get(job_id)
@@ -492,74 +621,147 @@ class JobManager:
 
     async def _run_subprocess(self, rec: JobRecord, export_spec: dict[str, Any] | None) -> None:
         is_export = export_spec is not None
+        export_key = (
+            (str(export_spec.get("format", "")), str(export_spec.get("quantization", "none")))
+            if export_spec is not None
+            else None
+        )
+        timeout_sec = self._effective_timeout(is_export=is_export)
         py_bin = self.tf_python if rec.framework == "tensorflow" else self.torch_python
         cmd = [py_bin, "-m", "runtime.run_job", str(rec.job_dir)]
         if export_spec is not None:
             cmd.extend(["--export-only", json.dumps(export_spec)])
             rec.export_in_progress = True
+            rec.export_stop_requested = False
         else:
             rec.status = "running"
             self._persist_status(rec)
 
         env = build_worker_env()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(BACKEND_DIR),
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=SUBPROCESS_STREAM_LIMIT,
-        )
-        rec.process = proc
+        timed_out = False
+        export_cancelled = False
+        rc = -1
+        proc: asyncio.subprocess.Process | None = None
+        stdout_task: asyncio.Task | None = None
+        stderr_task: asyncio.Task | None = None
 
-        def _handle_stdout_line(line: str) -> None:
-            if not line:
-                return
-            if line.startswith("{"):
-                try:
-                    ev = json.loads(line)
-                    etype = ev.get("type")
-                    if not is_export:
-                        if etype == "status" and ev.get("status") in ("running", "done", "stopped", "error"):
-                            rec.status = ev["status"]
-                            self._persist_status(rec)
-                        elif etype == "error":
-                            rec.status = "error"
-                            rec.error = ev.get("message")
-                            self._persist_status(rec)
-                    elif etype == "error":
-                        # Do not overwrite finished parent job status on failed export
-                        safe_ev = dict(ev)
-                        if not DEBUG:
-                            safe_ev["traceback"] = ""
-                        self._emit(rec, {**safe_ev, "scope": "export"})
-                        return
-                    if etype == "error" and not DEBUG:
-                        ev = {**ev, "traceback": ""}
-                    self._emit(rec, ev)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(BACKEND_DIR),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=SUBPROCESS_STREAM_LIMIT,
+                start_new_session=(os.name == "posix"),
+            )
+            rec.process = proc
+
+            if is_export and rec.export_stop_requested:
+                self._signal_process(proc, signal.SIGTERM)
+                grace = min(5.0, max(0.5, timeout_sec)) if timeout_sec is not None else 5.0
+                if rec._escalate_task is None or rec._escalate_task.done():
+                    rec._escalate_task = asyncio.create_task(self._escalate_export_stop(rec, grace_sec=grace))
+
+            def _handle_stdout_line(line: str) -> None:
+                if not line:
                     return
-                except json.JSONDecodeError:
-                    pass
-            self._emit(rec, {"type": "log", "message": line})
-
-        def _handle_stderr_line(line: str) -> None:
-            if line:
+                if line.startswith("{"):
+                    try:
+                        ev = _sanitize_json_value(json.loads(line))
+                        if not isinstance(ev, dict):
+                            self._emit(rec, {"type": "log", "message": line})
+                            return
+                        etype = ev.get("type")
+                        if not is_export:
+                            if etype == "status" and ev.get("status") in ("running", "done", "stopped", "error"):
+                                rec.status = ev["status"]
+                                self._persist_status(rec)
+                            elif etype == "done":
+                                if rec.stop_requested:
+                                    rec.status = "stopped"
+                                    self._persist_status(rec)
+                                elif rec.status != "error":
+                                    rec.status = "done"
+                                    self._persist_status(rec)
+                            elif etype == "error":
+                                rec.status = "error"
+                                rec.error = ev.get("message")
+                                self._persist_status(rec)
+                        elif etype == "error":
+                            # Do not overwrite finished parent job status on failed export
+                            safe_ev = dict(ev)
+                            if not DEBUG:
+                                safe_ev["traceback"] = ""
+                            self._emit(rec, {**safe_ev, "scope": "export"})
+                            return
+                        if etype == "error" and not DEBUG:
+                            ev = {**ev, "traceback": ""}
+                        self._emit(rec, ev)
+                        return
+                    except json.JSONDecodeError:
+                        pass
                 self._emit(rec, {"type": "log", "message": line})
 
-        assert proc.stdout is not None and proc.stderr is not None
-        await asyncio.gather(
-            self._read_stream_lines(proc.stdout, _handle_stdout_line),
-            self._read_stream_lines(proc.stderr, _handle_stderr_line),
-        )
-        rc = await proc.wait()
-        rec.process = None
+            def _handle_stderr_line(line: str) -> None:
+                if line:
+                    self._emit(rec, {"type": "log", "message": line})
+
+            assert proc.stdout is not None and proc.stderr is not None
+            stdout_task = asyncio.create_task(self._read_stream_lines(proc.stdout, _handle_stdout_line))
+            stderr_task = asyncio.create_task(self._read_stream_lines(proc.stderr, _handle_stderr_line))
+
+            async def _await_io_and_exit() -> int:
+                assert stdout_task is not None and stderr_task is not None and proc is not None
+                await asyncio.gather(stdout_task, stderr_task)
+                return await proc.wait()
+
+            try:
+                if timeout_sec is not None:
+                    rc = await asyncio.wait_for(_await_io_and_exit(), timeout=timeout_sec)
+                else:
+                    rc = await _await_io_and_exit()
+            except asyncio.TimeoutError:
+                timed_out = True
+                grace = min(5.0, max(0.5, timeout_sec / 2.0)) if timeout_sec is not None else 5.0
+                rc = await self._terminate_and_reap(proc, grace_sec=grace)
+                for t in (stdout_task, stderr_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                await self._terminate_and_reap(proc, grace_sec=2.0)
+                for t in (stdout_task, stderr_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                raise
+        finally:
+            export_cancelled = rec.export_stop_requested
+            rec.process = None
+            if rec._escalate_task is not None and not rec._escalate_task.done():
+                rec._escalate_task.cancel()
+                try:
+                    await rec._escalate_task
+                except asyncio.CancelledError:
+                    pass
+            rec._escalate_task = None
+            if is_export:
+                rec.export_in_progress = False
+                rec.export_stop_requested = False
+                if export_key is not None:
+                    rec.pending_exports.discard(export_key)
 
         if is_export:
-            rec.export_in_progress = False
-            if export_spec is not None:
-                key = (str(export_spec.get("format", "")), str(export_spec.get("quantization", "none")))
-                rec.pending_exports.discard(key)
-            if rc != 0 and export_spec is not None:
+            if export_spec is not None and (timed_out or rc != 0):
+                if timed_out:
+                    err_msg = f"Export timed out after {timeout_sec:g}s"
+                elif export_cancelled:
+                    err_msg = "Export cancelled by user."
+                else:
+                    err_msg = f"Export worker exited with code {rc}"
+                if timed_out or export_cancelled:
+                    self._emit(rec, {"type": "error", "scope": "export", "message": err_msg, "traceback": ""})
                 self._emit(
                     rec,
                     {
@@ -573,21 +775,28 @@ class JobManager:
                             "metric_name": None,
                             "metric_value": None,
                             "baseline_metric_value": None,
-                            "warnings": [f"Export worker exited with code {rc}"],
-                            "error": f"Export worker exited with code {rc}",
+                            "warnings": [err_msg],
+                            "error": err_msg,
                         },
                     },
                 )
             return
 
-        if rec.stop_requested:
-            rec.status = "stopped"
+        if timed_out:
+            rec.status = "error"
+            rec.error = f"Training timed out after {timeout_sec:g}s"
             self._persist_status(rec)
+            self._emit(rec, {"type": "error", "message": rec.error, "traceback": ""})
+        elif rec.stop_requested:
+            if rec.status != "stopped":
+                rec.status = "stopped"
+                self._persist_status(rec)
             self._emit(rec, {"type": "status", "status": "stopped", "message": "Job stopped."})
         elif rc == 0:
             if rec.status != "error":
-                rec.status = "done"
-                self._persist_status(rec)
+                if rec.status != "done":
+                    rec.status = "done"
+                    self._persist_status(rec)
                 self._emit(rec, {"type": "status", "status": "done", "message": "Job completed."})
         else:
             if rec.status != "error":
@@ -606,8 +815,8 @@ class JobManager:
             if not p.exists():
                 return default
             try:
-                return json.loads(p.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+                return _sanitize_json_value(json.loads(p.read_text(encoding="utf-8")))
+            except (json.JSONDecodeError, OSError):
                 return default
 
         def _read_text(name: str) -> str | None:

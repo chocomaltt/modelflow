@@ -2,20 +2,103 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
+
+DIR_MODE = 0o700
+FILE_MODE = 0o600
+
+_UNSAFE_FALLBACK_PARENTS = frozenset(
+    {
+        Path("/"),
+        Path("/tmp"),
+        Path("/var"),
+        Path("/var/tmp"),
+        Path("/home"),
+        Path("/root"),
+        Path("/etc"),
+    }
+)
+
+
+def chmod_private_dir(path: Path) -> Path:
+    try:
+        os.chmod(path, DIR_MODE)
+    except OSError:
+        pass
+    return path
+
+
+def chmod_private_file(path: Path) -> Path:
+    try:
+        os.chmod(path, FILE_MODE)
+    except OSError:
+        pass
+    return path
+
+
+def resolve_allowed_dataset_npz(job_dir: Path, raw_dataset_npz: str | Path) -> Path:
+    """Validate that job['dataset_npz'] resolves to a .npz file inside allowed dataset/data dirs."""
+    if not raw_dataset_npz or not isinstance(raw_dataset_npz, (str, Path)):
+        raise ValueError("Job specification is missing a valid dataset_npz path.")
+
+    job_dir_resolved = job_dir.resolve()
+    raw_p = Path(raw_dataset_npz)
+    ds_path = (job_dir_resolved / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
+
+    if ds_path.suffix.lower() != ".npz":
+        raise ValueError(f"Dataset path {str(raw_dataset_npz)!r} must refer to a .npz file.")
+
+    env_data_dir = os.environ.get("MODELFLOW_DATA_DIR")
+    if env_data_dir:
+        data_root = Path(env_data_dir).resolve()
+    else:
+        data_root = (Path(__file__).resolve().parents[2] / "data").resolve()
+
+    allowed_roots: list[Path] = [job_dir_resolved]
+
+    if job_dir_resolved.is_relative_to(data_root):
+        allowed_roots.append((data_root / "datasets").resolve())
+    elif job_dir_resolved.parent.name == "jobs":
+        allowed_roots.append((job_dir_resolved.parent.parent / "datasets").resolve())
+        if env_data_dir:
+            allowed_roots.append((data_root / "datasets").resolve())
+    else:
+        if env_data_dir:
+            allowed_roots.append((data_root / "datasets").resolve())
+        parent = job_dir_resolved.parent
+        unsafe = set(_UNSAFE_FALLBACK_PARENTS)
+        try:
+            unsafe.add(Path.home().resolve())
+        except Exception:
+            pass
+        if parent not in unsafe and len(parent.parts) >= 3:
+            allowed_roots.append(parent)
+
+    for root in allowed_roots:
+        if ds_path != root and ds_path.is_relative_to(root):
+            return ds_path
+
+    raise ValueError(
+        f"Blocked dataset_npz path {str(raw_dataset_npz)!r}: resolves outside allowed dataset directories."
+    )
 
 import numpy as np
 
 
 def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {k: _sanitize_json(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_sanitize_json(v) for v in value]
+    if isinstance(value, np.bool_):
+        return bool(value)
     if isinstance(value, np.floating):
         fv = float(value)
         return fv if math.isfinite(fv) else None
@@ -39,7 +122,7 @@ def load_job_and_data(job_dir: Path) -> tuple[dict[str, Any], dict[str, Any], di
     meta_path = job_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else job["meta"]
 
-    ds_path = Path(job["dataset_npz"])
+    ds_path = resolve_allowed_dataset_npz(job_dir, job["dataset_npz"])
     raw = np.load(ds_path)
     x_train = raw["x_train"]
     y_train = raw["y_train"]
@@ -146,14 +229,19 @@ def quantize_onnx_model(
     meta: dict[str, Any],
 ) -> list[str]:
     warnings: list[str] = []
+    out_sidecar = Path(f"{out_path}.data")
     if quantization == "none":
-        if base_onnx != out_path:
-            out_path.write_bytes(base_onnx.read_bytes())
+        import onnx
+
+        model = onnx.load(str(base_onnx), load_external_data=True)
+        out_sidecar.unlink(missing_ok=True)
+        onnx.save_model(model, str(out_path), save_as_external_data=False)
         return warnings
 
     if quantization == "dynamic_int8":
         from onnxruntime.quantization import QuantType, quantize_dynamic
 
+        out_sidecar.unlink(missing_ok=True)
         quantize_dynamic(str(base_onnx), str(out_path), weight_type=QuantType.QInt8)
         return warnings
 
@@ -197,6 +285,7 @@ def quantize_onnx_model(
             pass
 
         try:
+            out_sidecar.unlink(missing_ok=True)
             quantize_static(
                 str(src_for_quant),
                 str(out_path),
@@ -204,17 +293,18 @@ def quantize_onnx_model(
                 quant_format=QuantFormat.QDQ,
             )
         finally:
-            if prep_path.exists():
-                prep_path.unlink(missing_ok=True)
+            prep_path.unlink(missing_ok=True)
+            Path(f"{prep_path}.data").unlink(missing_ok=True)
         return warnings
 
     if quantization == "float16":
         import onnx
         from onnxconverter_common import float16
 
-        model = onnx.load(str(base_onnx))
+        model = onnx.load(str(base_onnx), load_external_data=True)
         model_fp16 = float16.convert_float_to_float16(model, keep_io_types=True)
-        onnx.save(model_fp16, str(out_path))
+        out_sidecar.unlink(missing_ok=True)
+        onnx.save_model(model_fp16, str(out_path), save_as_external_data=False)
         return warnings
 
     raise ValueError(f"Unsupported ONNX quantization {quantization!r}")

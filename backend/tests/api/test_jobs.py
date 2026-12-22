@@ -178,3 +178,261 @@ def test_job_stop_and_error_handling(temp_env: Path):
             time.sleep(0.05)
         assert det["status"] == "error"
         assert det["error"] == "Boom"
+
+
+def _make_slice1a_runtime_script(tmp_path: Path, mode: str) -> str:
+    """Create a fake runtime shim for testing export timeouts, export /stop, and done ordering."""
+    script = tmp_path / f"slice1a_{mode}.py"
+    code = f'''#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if "-m" in args and "runtime.capabilities" in args:
+    print(json.dumps({{
+        "available": True,
+        "version": "FakeRT 1.0",
+        "gpus": ["Fake GPU"],
+        "formats": {{"keras": ["none", "int8"], "tflite": ["none"]}},
+        "error": None,
+    }}))
+    sys.exit(0)
+
+if "-m" in args and "runtime.run_job" in args:
+    job_dir = Path(args[args.index("runtime.run_job") + 1])
+    mode = {mode!r}
+    is_export = "--export-only" in args
+
+    if is_export:
+        if mode in ("hang_export", "stop_export"):
+            print(json.dumps({{"type": "log", "message": "export started"}}), flush=True)
+            time.sleep(60)
+            sys.exit(0)
+        sys.exit(0)
+
+    if mode == "hang_train":
+        print(json.dumps({{"type": "status", "status": "running", "message": "Hanging train"}}), flush=True)
+        time.sleep(60)
+        sys.exit(0)
+
+    print(json.dumps({{"type": "status", "status": "running", "message": "Training"}}), flush=True)
+    (job_dir / "model.keras").write_bytes(b"FAKEKERAS")
+    (job_dir / "eval.json").write_text(json.dumps({{"metrics": {{"accuracy": 0.9}}, "confusion_matrix": None}}))
+    (job_dir / "history.json").write_text(json.dumps({{"epochs": [{{"epoch": 1, "logs": {{"loss": 0.2}}}}]}}))
+    exp = [{{"format": "keras", "quantization": "none", "file": "model.keras", "size_bytes": 9, "baseline_size_bytes": 9, "metric_name": "accuracy", "metric_value": 0.9, "baseline_metric_value": 0.9, "warnings": [], "error": None}}]
+    (job_dir / "exports.json").write_text(json.dumps(exp))
+    print(json.dumps({{"type": "done", "summary": {{"metrics": {{"accuracy": 0.9}}, "exports": exp}}}}), flush=True)
+    if mode == "slow_teardown_after_done":
+        time.sleep(1.5)
+'''
+    wrapper = tmp_path / f"slice1a_{mode}.sh"
+    script.write_text(code)
+    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+def test_get_job_sanitizes_legacy_nan_inf_json(temp_env: Path):
+    fake_py = _make_fake_runtime_script(temp_env, "normal")
+    jm = JobManager(tf_python=fake_py, torch_python=fake_py)
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        jid = client.post("/api/jobs", json=_sample_graph(iris["id"])).json()["job_id"]
+        for _ in range(50):
+            if client.get(f"/api/jobs/{jid}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+
+        # Simulate legacy/corrupt files containing literal NaN / Infinity / -Infinity
+        job_dir = jm.jobs[jid].job_dir
+        (job_dir / "history.json").write_text(
+            '{"epochs": [{"epoch": 1, "logs": {"loss": NaN, "val_loss": Infinity, "mae": -Infinity, "acc": 0.75}}]}',
+            encoding="utf-8",
+        )
+        (job_dir / "eval.json").write_text(
+            '{"metrics": {"mae": NaN, "mse": Infinity, "accuracy": 0.75}, "confusion_matrix": null}',
+            encoding="utf-8",
+        )
+        (job_dir / "exports.json").write_text(
+            '[{"format": "keras", "quantization": "none", "file": "model.keras", "size_bytes": 9, '
+            '"baseline_size_bytes": 9, "metric_name": "mae", "metric_value": NaN, '
+            '"baseline_metric_value": Infinity, "warnings": [], "error": null}]',
+            encoding="utf-8",
+        )
+
+        resp = client.get(f"/api/jobs/{jid}")
+        assert resp.status_code == 200
+        assert "NaN" not in resp.text and "Infinity" not in resp.text
+        body = json.loads(resp.text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        assert body["history"]["epochs"][0]["logs"] == {
+            "loss": None,
+            "val_loss": None,
+            "mae": None,
+            "acc": 0.75,
+        }
+        assert body["eval"]["metrics"] == {"mae": None, "mse": None, "accuracy": 0.75}
+        assert body["exports"][0]["metric_value"] is None
+        assert body["exports"][0]["baseline_metric_value"] is None
+
+
+def test_export_timeout_releases_worker_queue(temp_env: Path):
+    hang_py = _make_slice1a_runtime_script(temp_env, "hang_export")
+    jm = JobManager(tf_python=hang_py, torch_python=hang_py, export_timeout_sec=0.4)
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        g = _sample_graph(iris["id"])
+
+        jid1 = client.post("/api/jobs", json=g).json()["job_id"]
+        for _ in range(50):
+            if client.get(f"/api/jobs/{jid1}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/jobs/{jid1}").json()["status"] == "done"
+
+        # Enqueue hanging --export-only and immediately enqueue Job 2 behind it
+        er = client.post(f"/api/jobs/{jid1}/export", json={"format": "keras", "quantization": "int8"})
+        assert er.status_code == 200
+        jid2 = client.post("/api/jobs", json=g).json()["job_id"]
+
+        # Job 2 must complete once Job 1's hung export times out and releases the worker queue
+        for _ in range(80):
+            if client.get(f"/api/jobs/{jid2}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/jobs/{jid2}").json()["status"] == "done"
+        assert client.get(f"/api/jobs/{jid1}").json()["status"] == "done"
+        rec1 = jm.jobs[jid1]
+        assert rec1.export_in_progress is False
+        assert rec1.pending_exports == set()
+        assert any(
+            e.get("type") == "export" and "timed out" in str((e.get("result") or {}).get("error", "")).lower()
+            for e in rec1.events
+        )
+        assert any(
+            e.get("type") == "error" and e.get("scope") == "export" and "timed out" in str(e.get("message", "")).lower()
+            for e in rec1.events
+        )
+
+
+def test_train_timeout_marks_error_and_releases_worker_queue(temp_env: Path):
+    hang_train_py = _make_slice1a_runtime_script(temp_env, "hang_train")
+    normal_py = _make_slice1a_runtime_script(temp_env, "normal")
+    # Use hang_train for tensorflow and normal for pytorch so Job 2 can succeed right after Job 1 times out
+    jm = JobManager(tf_python=hang_train_py, torch_python=normal_py, train_timeout_sec=0.4)
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        g_tf = _sample_graph(iris["id"])
+        g_pt = _sample_graph(iris["id"])
+        for n in g_pt["nodes"]:
+            if n["type"] == "Trainer":
+                n["params"]["framework"] = "pytorch"
+                n["params"]["exports"] = []
+
+        jid1 = client.post("/api/jobs", json=g_tf).json()["job_id"]
+        jid2 = client.post("/api/jobs", json=g_pt).json()["job_id"]
+
+        for _ in range(80):
+            d1 = client.get(f"/api/jobs/{jid1}").json()
+            d2 = client.get(f"/api/jobs/{jid2}").json()
+            if d1["status"] == "error" and d2["status"] == "done":
+                break
+            time.sleep(0.05)
+
+        assert d1["status"] == "error"
+        assert "timed out" in (d1["error"] or "").lower()
+        assert d2["status"] == "done"
+
+
+def test_stop_cancels_active_export_and_does_not_mutate_idle_finished_job(temp_env: Path):
+    stop_py = _make_slice1a_runtime_script(temp_env, "stop_export")
+    jm = JobManager(tf_python=stop_py, torch_python=stop_py, export_timeout_sec=30.0)
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        g = _sample_graph(iris["id"])
+
+        jid1 = client.post("/api/jobs", json=g).json()["job_id"]
+        for _ in range(50):
+            if client.get(f"/api/jobs/{jid1}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/jobs/{jid1}").json()["status"] == "done"
+
+        # Calling /stop on an idle finished job must NOT mutate stop_requested
+        idle_stop = client.post(f"/api/jobs/{jid1}/stop")
+        assert idle_stop.status_code == 200
+        assert idle_stop.json()["status"] == "done"
+        assert jm.jobs[jid1].stop_requested is False
+
+        # Start a hung --export-only and cancel it via /stop
+        er = client.post(f"/api/jobs/{jid1}/export", json={"format": "keras", "quantization": "int8"})
+        assert er.status_code == 200
+        for _ in range(60):
+            if jm.jobs[jid1].export_in_progress and jm.jobs[jid1].process is not None:
+                break
+            time.sleep(0.05)
+        assert jm.jobs[jid1].export_in_progress is True
+
+        t0 = time.monotonic()
+        cancel_res = client.post(f"/api/jobs/{jid1}/stop")
+        assert cancel_res.status_code == 200
+
+        for _ in range(80):
+            if not jm.jobs[jid1].export_in_progress:
+                break
+            time.sleep(0.05)
+        assert jm.jobs[jid1].export_in_progress is False
+        assert time.monotonic() - t0 < 5.0
+        assert jm.jobs[jid1].stop_requested is False
+        assert jm.jobs[jid1].pending_exports == set()
+        assert client.get(f"/api/jobs/{jid1}").json()["status"] == "done"
+        assert any(
+            e.get("type") == "export" and "cancelled" in str((e.get("result") or {}).get("error", "")).lower()
+            for e in jm.jobs[jid1].events
+        )
+
+        # Queue remains unblocked for subsequent jobs
+        jid2 = client.post("/api/jobs", json=g).json()["job_id"]
+        for _ in range(50):
+            if client.get(f"/api/jobs/{jid2}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/jobs/{jid2}").json()["status"] == "done"
+
+
+def test_ws_done_event_sets_status_done_before_broadcast(temp_env: Path):
+    slow_done_py = _make_slice1a_runtime_script(temp_env, "slow_teardown_after_done")
+    jm = JobManager(tf_python=slow_done_py, torch_python=slow_done_py)
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        g = _sample_graph(iris["id"])
+
+        jid = client.post("/api/jobs", json=g).json()["job_id"]
+
+        with client.websocket_connect(f"/ws/jobs/{jid}", headers={"host": "127.0.0.1:8000"}) as ws:
+            saw_done = False
+            while True:
+                ev = ws.receive_json()
+                if ev.get("type") == "done":
+                    saw_done = True
+                    # Immediately query GET /api/jobs/{jid} while subprocess is still tearing down
+                    det = client.get(f"/api/jobs/{jid}").json()
+                    assert det["status"] == "done", f"Expected status='done' on WS done event, got {det['status']!r}"
+                    persisted = json.loads((jm.jobs[jid].job_dir / "status.json").read_text(encoding="utf-8"))
+                    assert persisted["status"] == "done"
+                    break
+            assert saw_done

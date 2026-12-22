@@ -127,3 +127,93 @@ def test_tf_run_job_exports_and_train_py(tmp_path: Path):
 
     subprocess.run([sys.executable, "train.py"], cwd=run_dir, env=full_env, check=True, capture_output=True, text=True)
     assert (run_dir / "model.keras").exists()
+
+
+def test_tf_bundle_requirements_and_nan_safe_json_cpu(tmp_path: Path, monkeypatch):
+    import os
+    import zipfile
+    import runtime.tf_runtime.train as tf_train
+
+    cap = {"tensorflow": detect_tensorflow()}
+    assert cap["tensorflow"]["available"]
+
+    npz_path, meta = make_iris_npz(tmp_path, n_features=8)
+    exports = [{"format": "keras", "quantization": "none", "options": {}}]
+    if "onnx" in cap["tensorflow"]["formats"]:
+        exports.append({"format": "onnx", "quantization": "none", "options": {}})
+    g = chain_graph(
+        [
+            ("d", "Dataset", {"dataset_id": meta.dataset_id}),
+            ("h1", "Dense", {"units": 8, "activation": "relu"}),
+            ("out", "Output", {}),
+            ("tr", "Trainer", {}),
+        ],
+        framework="tensorflow",
+        exports=exports,
+        epochs=1,
+    )
+
+    # 1. Verify bundle.zip requirements.txt excludes pytest via CPU run_job (and ONNX export has no sidecar)
+    job_dir = tmp_path / "tf_cpu_bundle_job"
+    write_job_dir(job_dir, g, meta, npz_path, capabilities=cap)
+    full_env = os.environ.copy()
+    full_env["PYTHONPATH"] = str(BACKEND_DIR)
+    proc = subprocess.run(
+        [sys.executable, "-m", "runtime.run_job", str(job_dir)],
+        cwd=BACKEND_DIR,
+        env=full_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"run_job failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert not list(job_dir.glob("*.onnx.data"))
+
+    with zipfile.ZipFile(job_dir / "bundle.zip", "r") as zf:
+        req_text = zf.read("requirements.txt").decode("utf-8")
+    pkgs = [
+        ln.strip().split("[")[0].split("=")[0].split(">")[0].split("<")[0].strip().lower()
+        for ln in req_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    assert "tensorflow" in pkgs
+    assert "keras" in pkgs
+    assert "pytest" not in pkgs
+
+    # 2. Verify NaN/Inf metrics in BOTH history.json and eval.json serialize cleanly with allow_nan=False
+    raw = np.load(npz_path)
+    x_train_nan = np.full_like(raw["x_train"], np.nan)
+    x_val_nan = np.full_like(raw["x_val"], np.nan)
+    nan_npz = tmp_path / "prepared_nan.npz"
+    np.savez(nan_npz, x_train=x_train_nan, y_train=raw["y_train"], x_val=x_val_nan, y_val=raw["y_val"])
+
+    nan_dir = tmp_path / "tf_nan_job"
+    g_nan = chain_graph(
+        [
+            ("d", "Dataset", {"dataset_id": meta.dataset_id}),
+            ("h1", "Dense", {"units": 8, "activation": "linear"}),
+            ("out", "Output", {}),
+            ("tr", "Trainer", {}),
+        ],
+        framework="tensorflow",
+        exports=[{"format": "keras", "quantization": "none", "options": {}}],
+        epochs=1,
+    )
+    write_job_dir(nan_dir, g_nan, meta, nan_npz, capabilities=cap)
+    monkeypatch.setattr(
+        tf_train,
+        "compute_eval_metrics",
+        lambda *_args, **_kwargs: ({"accuracy": float("nan"), "loss": float("-inf")}, None),
+    )
+    _, eval_metrics, _, _, _ = tf_train.run_tf_training(nan_dir)
+    assert eval_metrics == {"accuracy": None, "loss": None}
+
+    for fname in ("history.json", "eval.json"):
+        text = (nan_dir / fname).read_text(encoding="utf-8")
+        assert "NaN" not in text and "Infinity" not in text
+        json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert json.loads((nan_dir / "eval.json").read_text(encoding="utf-8"))["metrics"] == {
+        "accuracy": None,
+        "loss": None,
+    }
+    hist_logs = json.loads((nan_dir / "history.json").read_text(encoding="utf-8"))["epochs"][0]["logs"]
+    assert hist_logs["loss"] is None

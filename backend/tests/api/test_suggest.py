@@ -245,3 +245,83 @@ def test_llm_missing_key_and_mock_fix_filtering(monkeypatch):
     assert out["advice_markdown"] == "Add dropout after h1."
     assert len(out["fixes"]) == 1
     assert out["fixes"][0]["layer_type"] == "Dropout"
+
+
+def test_suggest_handles_non_list_trainer_exports():
+    meta = _tab_meta("multiclass", 3)
+    jm = JobManager(tf_python="/nonexistent", torch_python="/nonexistent")
+    with TestClient(create_app(jm), base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        for bad_exports in (123, True, "keras", {"format": "keras"}, None):
+            g = _chain([
+                ("d", "Dataset", {"dataset_id": ""}),
+                ("h1", "Dense", {"units": 16}),
+                ("out", "Output", {}),
+                ("tr", "Trainer", {"exports": bad_exports}),
+            ])
+            # Direct rule engine must not raise TypeError
+            items = analyze_suggestions(g, meta)
+            assert isinstance(items, list)
+            # HTTP endpoint must return 200 rather than 500
+            res = client.post("/api/suggest", json=g.model_dump())
+            assert res.status_code == 200
+            assert isinstance(res.json(), list)
+
+
+def test_patches_block_singleton_replace_and_insert_after():
+    from app.suggest.patches import validate_fix_op
+    from mfcore.schemas import FixOp
+
+    g = _chain([
+        ("d", "Dataset", {"dataset_id": "ds_t"}),
+        ("h1", "Dense", {"units": 16}),
+        ("out", "Output", {}),
+        ("tr", "Trainer", {}),
+    ])
+
+    # replace_node: Dataset, Output, Trainer blocked as target
+    for singleton_id in ("d", "out", "tr"):
+        fix = FixOp(op="replace_node", node_id=singleton_id, layer_type="Dense")
+        assert validate_fix_op(fix, g, framework="tensorflow") is False
+        with pytest.raises(ValueError):
+            apply_fix(g, fix)
+
+    # replace_node: Dataset, Output, Trainer blocked as replacement
+    for singleton_type in ("Dataset", "Output", "Trainer"):
+        fix = FixOp(op="replace_node", node_id="h1", layer_type=singleton_type)
+        assert validate_fix_op(fix, g, framework="tensorflow") is False
+        with pytest.raises(ValueError):
+            apply_fix(g, fix)
+
+    # insert_after: Output and Trainer blocked as target
+    for blocked_id in ("out", "tr"):
+        fix = FixOp(op="insert_after", node_id=blocked_id, layer_type="Dense")
+        assert validate_fix_op(fix, g, framework="tensorflow") is False
+        with pytest.raises(ValueError):
+            apply_fix(g, fix)
+
+    # Valid mutations remain allowed
+    ok_after_ds = FixOp(op="insert_after", node_id="d", layer_type="Dense")
+    assert validate_fix_op(ok_after_ds, g, framework="tensorflow") is True
+    g_after = apply_fix(g, ok_after_ds)
+    assert len(g_after.nodes) == len(g.nodes) + 1
+
+    ok_replace = FixOp(op="replace_node", node_id="h1", layer_type="Dropout")
+    assert validate_fix_op(ok_replace, g, framework="tensorflow") is True
+    g_rep = apply_fix(g, ok_replace)
+    assert next(n for n in g_rep.nodes if n.id == "h1").type == "Dropout"
+
+    # Also verify HTTP /api/suggest/apply returns 400 on blocked ops
+    jm = JobManager(tf_python="/nonexistent", torch_python="/nonexistent")
+    with TestClient(create_app(jm), base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        for payload_fix in (
+            {"op": "replace_node", "node_id": "d", "layer_type": "Dense"},
+            {"op": "replace_node", "node_id": "out", "layer_type": "Dense"},
+            {"op": "replace_node", "node_id": "tr", "layer_type": "Dense"},
+            {"op": "replace_node", "node_id": "h1", "layer_type": "Dataset"},
+            {"op": "replace_node", "node_id": "h1", "layer_type": "Output"},
+            {"op": "replace_node", "node_id": "h1", "layer_type": "Trainer"},
+            {"op": "insert_after", "node_id": "out", "layer_type": "Dense"},
+            {"op": "insert_after", "node_id": "tr", "layer_type": "Dense"},
+        ):
+            r = client.post("/api/suggest/apply", json={"graph": g.model_dump(), "fix": payload_fix})
+            assert r.status_code == 400, f"Expected 400 for {payload_fix}, got {r.status_code}"

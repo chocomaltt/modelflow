@@ -9,7 +9,7 @@ from fastapi import APIRouter, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 from ..config import DEBUG, MAX_DOWNLOAD_BYTES
-from ..datasets.prepare import get_dataset_preview, prepare_dataset
+from ..datasets.prepare import PrepareConfig, get_dataset_preview, prepare_dataset
 from ..datasets.profile import profile_dataset
 from ..datasets.registry import dataset_dir, delete_dataset, get_dataset_info, list_datasets
 from ..datasets.sources import (
@@ -176,7 +176,7 @@ async def get_preview(ds_id: str, selected_csv: str | None = Query(default=None)
 
 
 @router.post("/{ds_id}/prepare")
-async def prepare_one(ds_id: str, config: dict[str, Any]) -> dict[str, Any]:
+async def prepare_one(ds_id: str, config: PrepareConfig) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(prepare_dataset, ds_id, config)
     except FileNotFoundError as exc:

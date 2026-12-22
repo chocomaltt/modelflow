@@ -235,6 +235,44 @@ def test_emit_sanitizes_nan_and_inf(capsys):
     assert parsed["logs"]["acc"] == 0.9
 
 
+def test_bundle_requirements_for_pytorch_and_tf(tmp_path: Path):
+    from runtime.run_job import _build_bundle
+
+    npz = tmp_path / "dataset.npz"
+    np.savez(npz, x_train=np.zeros((2, 4), dtype=np.float32), y_train=np.zeros((2,), dtype=np.int64))
+
+    for fw in ("pytorch", "tensorflow"):
+        jdir = tmp_path / f"job_{fw}"
+        jdir.mkdir()
+        (jdir / "train.py").write_text("# train\n", encoding="utf-8")
+        (jdir / "model_def.py").write_text("# model\n", encoding="utf-8")
+        job = {"framework": fw, "dataset_npz": str(npz)}
+        _build_bundle(jdir, job, [])
+
+        bundle = jdir / "bundle.zip"
+        assert bundle.exists()
+        with zipfile.ZipFile(bundle, "r") as zf:
+            assert "requirements.txt" in zf.namelist()
+            req_text = zf.read("requirements.txt").decode("utf-8")
+
+        lines = [ln.strip() for ln in req_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        pkgs = [ln.split("[")[0].split("=")[0].split(">")[0].split("<")[0].strip().lower() for ln in lines]
+        assert "pytest" not in pkgs, f"{fw} bundle requirements must exclude pytest: {lines}"
+        assert "numpy" in pkgs
+        if fw == "pytorch":
+            assert "torch" in pkgs, f"PyTorch bundle requirements must include torch: {lines}"
+            assert "onnx" in pkgs
+            assert "onnxruntime" in pkgs
+        else:
+            assert "tensorflow" in pkgs
+            assert "keras" in pkgs
+
+    # Ensure dev requirements files used by Makefile still exist and retain pytest
+    backend_root = Path(__file__).resolve().parents[2]
+    assert "pytest" in (backend_root / "requirements-torch.txt").read_text(encoding="utf-8")
+    assert "pytest" in (backend_root / "requirements-tf.txt").read_text(encoding="utf-8")
+
+
 def test_generated_train_py_dataset_flag_and_torch_reg_logging():
     meta = _tab_meta()
     g_tf = _mk(

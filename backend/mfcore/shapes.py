@@ -1,7 +1,34 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
+
+MAX_DENSE_UNITS = 16_384
+MAX_OUTPUT_UNITS = 16_384
+MAX_CONV_FILTERS = 4_096
+MAX_KERNEL_SIZE = 64
+MAX_STRIDE_SIZE = 32
+MAX_DILATION_RATE = 16
+MAX_POOL_SIZE = 32
+MAX_RNN_UNITS = 4_096
+MAX_EMBEDDING_INPUT_DIM = 500_000
+MAX_EMBEDDING_OUTPUT_DIM = 4_096
+
+MAX_TOTAL_PARAMS = int(os.environ.get("MODELFLOW_MAX_TOTAL_PARAMS", "500000000"))
+_INIT_MAX_TOTAL_PARAMS = MAX_TOTAL_PARAMS
+
+
+def get_max_total_params() -> int:
+    if MAX_TOTAL_PARAMS != _INIT_MAX_TOTAL_PARAMS:
+        return MAX_TOTAL_PARAMS
+    env_val = os.environ.get("MODELFLOW_MAX_TOTAL_PARAMS")
+    if env_val is not None:
+        try:
+            return int(env_val)
+        except ValueError:
+            return MAX_TOTAL_PARAMS
+    return MAX_TOTAL_PARAMS
 
 from .catalog import (
     ACTIVATION_BY_ID,
@@ -223,6 +250,9 @@ def infer_node(
         if units is None or units <= 0:
             errors.append("Dense units must be a positive integer.")
             return None, False, 0, 0, errors, warnings
+        if units > MAX_DENSE_UNITS:
+            errors.append(f"Dense units must be <= {MAX_DENSE_UNITS}.")
+            return None, False, 0, 0, errors, warnings
         use_bias = bool(p.get("use_bias", True))
         in_dim = in_shape[-1]
         params = in_dim * units + (units if use_bias else 0)
@@ -243,6 +273,15 @@ def infer_node(
             or filters <= 0 or k <= 0 or s <= 0 or d <= 0
         ):
             errors.append("Conv1D filters, kernel_size, strides, and dilation_rate must be positive integers.")
+            return None, False, 0, 0, errors, warnings
+        if filters > MAX_CONV_FILTERS:
+            errors.append(f"Conv1D filters must be <= {MAX_CONV_FILTERS}.")
+            return None, False, 0, 0, errors, warnings
+        if k > MAX_KERNEL_SIZE or s > MAX_STRIDE_SIZE or d > MAX_DILATION_RATE:
+            errors.append(
+                f"Conv1D kernel_size (<= {MAX_KERNEL_SIZE}), strides (<= {MAX_STRIDE_SIZE}), "
+                f"and dilation_rate (<= {MAX_DILATION_RATE}) exceed limits."
+            )
             return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
@@ -275,6 +314,19 @@ def infer_node(
         if filters is None or filters <= 0 or kh <= 0 or kw <= 0 or sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0:
             errors.append("Conv2D filters, kernel_size, strides, and dilation_rate must be positive integers.")
             return None, False, 0, 0, errors, warnings
+        if filters > MAX_CONV_FILTERS:
+            errors.append(f"Conv2D filters must be <= {MAX_CONV_FILTERS}.")
+            return None, False, 0, 0, errors, warnings
+        if (
+            kh > MAX_KERNEL_SIZE or kw > MAX_KERNEL_SIZE
+            or sh > MAX_STRIDE_SIZE or sw > MAX_STRIDE_SIZE
+            or dh > MAX_DILATION_RATE or dw > MAX_DILATION_RATE
+        ):
+            errors.append(
+                f"Conv2D kernel_size (<= {MAX_KERNEL_SIZE}), strides (<= {MAX_STRIDE_SIZE}), "
+                f"and dilation_rate (<= {MAX_DILATION_RATE}) exceed limits."
+            )
+            return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
             return None, False, 0, 0, errors, warnings
@@ -301,6 +353,9 @@ def infer_node(
         if st is None or st <= 0:
             errors.append("MaxPooling1D strides must be a positive integer.")
             return None, False, 0, 0, errors, warnings
+        if ps > MAX_POOL_SIZE or st > MAX_STRIDE_SIZE:
+            errors.append(f"MaxPooling1D pool_size (<= {MAX_POOL_SIZE}) or strides (<= {MAX_STRIDE_SIZE}) exceed limits.")
+            return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
             return None, False, 0, 0, errors, warnings
@@ -324,6 +379,9 @@ def infer_node(
         sh, sw = st
         if ph <= 0 or pw <= 0 or sh <= 0 or sw <= 0:
             errors.append(f"{ntype} pool_size and strides must be > 0.")
+            return None, False, 0, 0, errors, warnings
+        if ph > MAX_POOL_SIZE or pw > MAX_POOL_SIZE or sh > MAX_STRIDE_SIZE or sw > MAX_STRIDE_SIZE:
+            errors.append(f"{ntype} pool_size (<= {MAX_POOL_SIZE}) or strides (<= {MAX_STRIDE_SIZE}) exceed limits.")
             return None, False, 0, 0, errors, warnings
         if pad not in ("valid", "same"):
             errors.append(f"Invalid padding {pad!r}.")
@@ -440,6 +498,12 @@ def infer_node(
         if out_dim is None or in_dim < 2 or out_dim < 1:
             errors.append("Embedding input_dim must be >= 2 and output_dim >= 1.")
             return None, False, 0, 0, errors, warnings
+        if in_dim > MAX_EMBEDDING_INPUT_DIM:
+            errors.append(f"Embedding input_dim must be <= {MAX_EMBEDDING_INPUT_DIM}.")
+            return None, False, 0, 0, errors, warnings
+        if out_dim > MAX_EMBEDDING_OUTPUT_DIM:
+            errors.append(f"Embedding output_dim must be <= {MAX_EMBEDDING_OUTPUT_DIM}.")
+            return None, False, 0, 0, errors, warnings
         params = in_dim * out_dim
         return (in_shape[0], out_dim), False, params, params, errors, warnings
 
@@ -451,6 +515,9 @@ def infer_node(
         ret_seq = bool(p.get("return_sequences", False))
         if units is None or units <= 0:
             errors.append(f"{ntype} units must be a positive integer.")
+            return None, False, 0, 0, errors, warnings
+        if units > MAX_RNN_UNITS:
+            errors.append(f"{ntype} units must be <= {MAX_RNN_UNITS}.")
             return None, False, 0, 0, errors, warnings
         in_f = in_shape[1]
         cell = ntype.lower() if ntype in ("LSTM", "GRU") else str(p.get("cell", "lstm")).lower()
@@ -521,6 +588,9 @@ def infer_node(
         units = resolved_auto["output_units"]
         if units <= 0:
             errors.append("Output units must be > 0.")
+            return None, False, 0, 0, errors, warnings
+        if units > MAX_OUTPUT_UNITS:
+            errors.append(f"Output units must be <= {MAX_OUTPUT_UNITS}.")
             return None, False, 0, 0, errors, warnings
         if meta is not None:
             expected_units = (

@@ -3,15 +3,70 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import traceback
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from .common import emit, load_job_and_data
+from .common import _sanitize_json, chmod_private_file, emit, load_job_and_data, resolve_allowed_dataset_npz
 
 DEBUG = os.environ.get("MODELFLOW_DEBUG", "").strip().lower() in ("1", "true", "yes")
+
+_BUNDLE_EXCLUDED_PACKAGES = frozenset({"pytest", "pytest-cov", "pytest-asyncio"})
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+
+
+def _req_package_name(line: str) -> str | None:
+    stripped = line.split("#", 1)[0].strip()
+    if not stripped or stripped.startswith("-"):
+        return None
+    m = _REQ_NAME_RE.match(stripped)
+    if not m:
+        return None
+    return m.group(1).lower().replace("_", "-")
+
+
+def _bundle_requirements_text(framework: str) -> str:
+    req_name = "requirements-tf.txt" if framework == "tensorflow" else "requirements-torch.txt"
+    req_src = Path(__file__).resolve().parent.parent / req_name
+
+    lines: list[str] = []
+    seen_pkgs: set[str] = set()
+    if req_src.exists():
+        for raw_line in req_src.read_text(encoding="utf-8").splitlines():
+            clean = raw_line.strip()
+            if not clean or clean.startswith("#"):
+                continue
+            pkg = _req_package_name(clean)
+            if pkg is None or pkg in _BUNDLE_EXCLUDED_PACKAGES:
+                continue
+            if pkg not in seen_pkgs:
+                lines.append(clean)
+                seen_pkgs.add(pkg)
+
+    if framework == "pytorch":
+        if "torch" not in seen_pkgs:
+            lines.insert(0, "torch>=2.4")
+            seen_pkgs.add("torch")
+        if "numpy" not in seen_pkgs:
+            lines.append("numpy>=2.0")
+            seen_pkgs.add("numpy")
+    else:
+        if not lines:
+            lines = [
+                "tensorflow[and-cuda]==2.21.0",
+                "keras==3.15.1",
+                "ai-edge-litert>=2.0",
+                "numpy>=2.0",
+                "onnx>=1.16",
+                "onnxruntime>=1.19",
+            ]
+        elif "numpy" not in seen_pkgs:
+            lines.append("numpy>=2.0")
+
+    return "\n".join(lines) + "\n"
 
 
 def _build_bundle(job_dir: Path, job: dict[str, Any], export_results: list[dict[str, Any]]) -> None:
@@ -40,7 +95,7 @@ def _build_bundle(job_dir: Path, job: dict[str, Any], export_results: list[dict[
         if ep.exists() and ep not in files_to_pack:
             files_to_pack.append(ep)
 
-    ds_npz = Path(job["dataset_npz"])
+    ds_npz = resolve_allowed_dataset_npz(job_dir, job["dataset_npz"])
     max_ds_bytes = 200 * 1024 * 1024
     include_ds = ds_npz.exists() and ds_npz.stat().st_size <= max_ds_bytes
 
@@ -60,17 +115,16 @@ def _build_bundle(job_dir: Path, job: dict[str, Any], export_results: list[dict[
         readme_text += "dataset.npz is included beside train.py, so `python train.py` runs directly.\n"
     readme_path = job_dir / "README_BUNDLE.txt"
     readme_path.write_text(readme_text, encoding="utf-8")
+    chmod_private_file(readme_path)
 
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p in files_to_pack:
             zf.write(p, p.name)
         zf.write(readme_path, readme_path.name)
-        req_name = "requirements-tf.txt" if framework == "tensorflow" else "requirements-torch.txt"
-        req_src = Path(__file__).resolve().parent.parent / req_name
-        if req_src.exists():
-            zf.write(req_src, "requirements.txt")
+        zf.writestr("requirements.txt", _bundle_requirements_text(framework))
         if include_ds:
             zf.write(ds_npz, "dataset.npz")
+    chmod_private_file(bundle_path)
 
 
 def main() -> None:
@@ -82,6 +136,7 @@ def main() -> None:
     job_dir = args.job_dir.resolve()
     try:
         job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        resolve_allowed_dataset_npz(job_dir, job.get("dataset_npz", ""))
         framework = job["framework"]
 
         if args.export_only:
@@ -104,7 +159,7 @@ def main() -> None:
                 import keras
                 from .tf_runtime.export import run_tf_exports
 
-                model = keras.models.load_model(base_path)
+                model = keras.models.load_model(base_path, safe_mode=True)
                 new_res = run_tf_exports(model, base_path, eval_metrics, [spec], job_dir, meta, data)
             else:
                 import torch
@@ -118,7 +173,11 @@ def main() -> None:
             merged = [r for r in existing if not (r["format"] == spec["format"] and r.get("quantization", "none") == spec.get("quantization", "none"))]
             merged.extend(new_res)
             tmp_exp = job_dir / "exports.json.tmp"
-            tmp_exp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+            tmp_exp.write_text(
+                json.dumps(_sanitize_json(merged), indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+            chmod_private_file(tmp_exp)
             os.replace(tmp_exp, job_dir / "exports.json")
             _build_bundle(job_dir, job, merged)
             emit("done", scope="export", summary={"metrics": eval_metrics, "exports": merged})
@@ -139,7 +198,11 @@ def main() -> None:
             export_results = run_torch_exports(model, base_path, eval_metrics, exports, job_dir, meta, data)
 
         tmp_exp = job_dir / "exports.json.tmp"
-        tmp_exp.write_text(json.dumps(export_results, indent=2), encoding="utf-8")
+        tmp_exp.write_text(
+            json.dumps(_sanitize_json(export_results), indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        chmod_private_file(tmp_exp)
         os.replace(tmp_exp, job_dir / "exports.json")
         _build_bundle(job_dir, job, export_results)
         emit("done", summary={"metrics": eval_metrics, "exports": export_results})

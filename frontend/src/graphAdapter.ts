@@ -9,16 +9,56 @@ export interface LayerNodeData extends Record<string, unknown> {
 export type FlowNode = RFNode<LayerNodeData, 'layer'>
 export type FlowEdge = RFEdge
 
+export const SINGLETON_NODE_TYPES = new Set(['Dataset', 'Output', 'Trainer'])
+
+export function isSingletonNodeType(type: string): boolean {
+  return SINGLETON_NODE_TYPES.has(type)
+}
+
 export function toFlowNodes(graph: MFGraph): FlowNode[] {
   return graph.nodes.map((n) => ({
     id: n.id,
     type: 'layer',
     position: { x: n.position.x, y: n.position.y },
+    deletable: !SINGLETON_NODE_TYPES.has(n.type),
     data: {
       mfType: n.type,
       params: n.params,
     },
   }))
+}
+
+export function filterDeletableElements(
+  candidateNodes: FlowNode[],
+  candidateEdges: FlowEdge[],
+  allNodes: FlowNode[],
+): {
+  nodes: FlowNode[]
+  edges: FlowEdge[]
+  blockedSingletons: FlowNode[]
+} {
+  const blockedMap = new Map<string, FlowNode>()
+  for (const n of candidateNodes) {
+    if (SINGLETON_NODE_TYPES.has(n.data.mfType)) {
+      blockedMap.set(n.id, n)
+    }
+  }
+  for (const n of allNodes) {
+    if (n.selected && SINGLETON_NODE_TYPES.has(n.data.mfType)) {
+      blockedMap.set(n.id, n)
+    }
+  }
+  const blockedSingletons = Array.from(blockedMap.values())
+  const allowedNodes = candidateNodes.filter((n) => !SINGLETON_NODE_TYPES.has(n.data.mfType))
+  const allowedNodeIds = new Set(allowedNodes.map((n) => n.id))
+
+  const allowedEdges = candidateEdges.filter((e) => {
+    const touchesBlocked = blockedMap.has(e.source) || blockedMap.has(e.target)
+    if (!touchesBlocked) return true
+    return allowedNodeIds.has(e.source) || allowedNodeIds.has(e.target)
+  })
+
+  return { nodes: allowedNodes, edges: allowedEdges, blockedSingletons }
 }
 
 export function toFlowEdges(graph: MFGraph): FlowEdge[] {

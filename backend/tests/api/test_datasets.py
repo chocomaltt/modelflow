@@ -44,6 +44,29 @@ def test_builtin_sklearn_iris_wine_diabetes():
     assert prep_d["meta"]["task"] == "regression"
 
 
+def test_builtin_california_housing_preserves_float_targets():
+    import pandas as pd
+
+    # Verify classification builtin still maps class names properly
+    iris = load_builtin_source("iris")
+    iris_df = pd.read_csv(reg.dataset_dir(iris["id"]) / "raw" / "iris.csv")
+    assert set(iris_df["target"].unique()) == {"setosa", "versicolor", "virginica"}
+
+    # Verify california_housing ingests cleanly with continuous float targets preserved
+    ch = load_builtin_source("california_housing")
+    assert ch["profile"]["kind"] == "tabular"
+    assert ch["profile"]["n_rows"] > 1000
+    ch_df = pd.read_csv(reg.dataset_dir(ch["id"]) / "raw" / "california_housing.csv")
+    assert "MedHouseVal" in ch_df.columns
+    assert pd.api.types.is_float_dtype(ch_df["MedHouseVal"])
+    assert ch_df["MedHouseVal"].nunique() > 100
+
+    prep_ch = prepare_dataset(ch["id"], {"target": "MedHouseVal", "task": "auto"})
+    assert prep_ch["prepared"] is True
+    assert prep_ch["meta"]["task"] == "regression"
+    assert prep_ch["meta"]["n_targets"] == 1
+
+
 def test_csv_upload_and_prepare_with_missing_and_cats():
     csv_bytes = (
         b"num1,cat1,label\n"

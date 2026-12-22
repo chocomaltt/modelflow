@@ -56,13 +56,39 @@ function cloneGraph(g: MFGraph): MFGraph {
   return structuredClone(g)
 }
 
-const TERMINAL_JOB_STATUSES = new Set(['done', 'stopped', 'error'])
+const TERMINAL_JOB_STATUSES = new Set(['done', 'failed', 'stopped', 'error'])
+
+function resolveNextJobStatus(
+  current: string | null,
+  incoming: string | null | undefined,
+): string | null {
+  if (!incoming) return current
+  if (
+    current &&
+    TERMINAL_JOB_STATUSES.has(current) &&
+    !TERMINAL_JOB_STATUSES.has(incoming)
+  ) {
+    return current
+  }
+  return incoming
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'name' in err &&
+    (err as { name?: unknown }).name === 'AbortError'
+  )
+}
 
 export function exportKey(format: string, quantization: string): string {
   return `${format}::${quantization}`
 }
 
 let validateTimer: ReturnType<typeof setTimeout> | null = null
+let validateSeq = 0
+let validateAbortController: AbortController | null = null
 let unsubscribeWs: (() => void) | null = null
 let subscribedJobId: string | null = null
 
@@ -470,31 +496,68 @@ export const useStore = create<ModelFlowState>((set, get) => ({
   },
 
   scheduleValidate: () => {
+    validateSeq += 1
+    if (validateAbortController) {
+      validateAbortController.abort()
+      validateAbortController = null
+    }
     if (validateTimer !== null) globalThis.clearTimeout(validateTimer)
     validateTimer = globalThis.setTimeout(() => {
-      get().runValidateAndSuggest()
+      validateTimer = null
+      void get().runValidateAndSuggest()
     }, 300)
   },
 
   runValidateAndSuggest: async () => {
+    if (validateTimer !== null) {
+      globalThis.clearTimeout(validateTimer)
+      validateTimer = null
+    }
+    if (validateAbortController) {
+      validateAbortController.abort()
+    }
+    const controller = new AbortController()
+    validateAbortController = controller
+    const seq = ++validateSeq
     const { graph, selectedNodeId } = get()
     set({ validating: true })
     try {
       const [validation, suggestions] = await Promise.all([
-        api.validateGraph(graph),
-        api.suggest(graph),
+        api.validateGraph(graph, controller.signal),
+        api.suggest(graph, controller.signal),
       ])
+      if (seq !== validateSeq) return
+      if (validateAbortController === controller) validateAbortController = null
       set({ validation, suggestions, validating: false })
       if (selectedNodeId && graph.nodes.some((n) => n.id === selectedNodeId)) {
         api
-          .suggestNext(graph, selectedNodeId)
+          .suggestNext(graph, selectedNodeId, controller.signal)
           .then((nextCandidates) => {
-            if (get().selectedNodeId === selectedNodeId) set({ nextCandidates })
+            if (seq === validateSeq && get().selectedNodeId === selectedNodeId) {
+              set({ nextCandidates })
+            }
           })
           .catch(() => {})
+      } else {
+        set({ nextCandidates: [] })
       }
-    } catch {
-      set({ validating: false })
+    } catch (err) {
+      if (seq !== validateSeq) return
+      if (validateAbortController === controller) validateAbortController = null
+      if (controller.signal.aborted || isAbortError(err)) {
+        set({ validating: false })
+        return
+      }
+      set({
+        validation: null,
+        suggestions: [],
+        nextCandidates: [],
+        validating: false,
+      })
+      get().pushToast(
+        'error',
+        `Validation failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
     }
   },
 
@@ -642,12 +705,16 @@ export function handleJobEvent(
   if (get().activeJobId !== jobId) return
 
   if (ev.type === 'status') {
-    const nextStatus = ev.status ?? get().jobStatus
+    const nextStatus = resolveNextJobStatus(get().jobStatus, ev.status)
     set((s) => ({
-      jobStatus: ev.status ?? s.jobStatus,
+      jobStatus: resolveNextJobStatus(s.jobStatus, ev.status),
+      jobError:
+        (nextStatus === 'failed' || nextStatus === 'error') && ev.message
+          ? ev.message
+          : s.jobError,
       jobLogs: ev.message ? [...s.jobLogs.slice(-400), `[status] ${ev.message}`] : s.jobLogs,
     }))
-    if (nextStatus === 'stopped' && get().pendingExports.length === 0) {
+    if (nextStatus && TERMINAL_JOB_STATUSES.has(nextStatus) && get().pendingExports.length === 0) {
       closeJobWs()
     }
   } else if (ev.type === 'log' && ev.message) {
@@ -695,23 +762,43 @@ export function handleJobEvent(
       closeJobWs()
     }
   } else if (ev.type === 'done') {
+    if (ev.scope !== 'export') {
+      set((s) => ({
+        jobStatus: resolveNextJobStatus(s.jobStatus, 'done'),
+      }))
+    }
+    if (get().pendingExports.length === 0) {
+      closeJobWs()
+    }
     api
       .getJob(jobId)
       .then((det) => {
         if (get().activeJobId !== jobId) return
-        set({
-          jobStatus: det.status,
+        const nextStatus = resolveNextJobStatus(get().jobStatus, det.status)
+        set((s) => ({
+          jobStatus: nextStatus,
           jobExports: det.exports || [],
           jobConfusion: det.eval?.confusion_matrix ?? null,
           jobMetrics: det.eval?.metrics ?? null,
           jobCode: det.code || { train_py: null, model_def_py: null },
-          jobEpochs: det.history?.epochs?.length ? det.history.epochs : get().jobEpochs,
-        })
-        if (TERMINAL_JOB_STATUSES.has(det.status) && get().pendingExports.length === 0) {
+          jobEpochs: det.history?.epochs?.length ? det.history.epochs : s.jobEpochs,
+          jobError: det.error ?? s.jobError,
+        }))
+        if (
+          nextStatus &&
+          TERMINAL_JOB_STATUSES.has(nextStatus) &&
+          get().pendingExports.length === 0
+        ) {
           closeJobWs()
         }
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (get().activeJobId !== jobId) return
+        get().pushToast(
+          'error',
+          `Failed to load job details: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
   }
 }
 
@@ -726,9 +813,78 @@ function attachJobSubscription(jobId: string, get: StoreGet, set: StoreSet): voi
         subscribedJobId = null
         unsubscribeWs = null
       }
-      if (code === 4403 && get().activeJobId === jobId) {
-        get().pushToast('error', 'WebSocket rejected (4403): non-local Origin is not allowed.')
+      if (get().activeJobId !== jobId) return
+
+      const prevPending = get().pendingExports
+      const hadPendingExports = prevPending.length > 0
+      const wasActiveRun = !TERMINAL_JOB_STATUSES.has(get().jobStatus ?? '')
+
+      if (hadPendingExports) {
+        set({ pendingExports: [] })
       }
+
+      if (code === 4403) {
+        get().pushToast('error', 'WebSocket rejected (4403): non-local Origin is not allowed.')
+        return
+      }
+      if (code === 4404) {
+        if (wasActiveRun) {
+          set((s) => ({
+            jobStatus: resolveNextJobStatus(s.jobStatus, 'error'),
+            jobError: s.jobError ?? 'Job not found on server.',
+          }))
+        }
+        get().pushToast('error', 'Job stream closed (4404): job not found.')
+        return
+      }
+
+      api
+        .getJob(jobId)
+        .then((det) => {
+          if (get().activeJobId !== jobId) return
+          const nextStatus = resolveNextJobStatus(get().jobStatus, det.status)
+          const reconciledExports = det.exports || []
+          set((s) => ({
+            jobStatus: nextStatus,
+            jobExports: reconciledExports,
+            jobConfusion: det.eval?.confusion_matrix ?? null,
+            jobMetrics: det.eval?.metrics ?? null,
+            jobCode: det.code || { train_py: null, model_def_py: null },
+            jobEpochs: det.history?.epochs?.length ? det.history.epochs : s.jobEpochs,
+            jobError: det.error ?? s.jobError,
+          }))
+          const reconciledKeys = new Set(
+            reconciledExports.map((r) => exportKey(r.format, r.quantization)),
+          )
+          const missingExports = prevPending.filter((k) => !reconciledKeys.has(k))
+          const stillActive = !TERMINAL_JOB_STATUSES.has(nextStatus ?? '')
+          if (
+            stillActive ||
+            missingExports.length > 0 ||
+            (code !== 1000 && (wasActiveRun || hadPendingExports))
+          ) {
+            get().pushToast(
+              'warning',
+              stillActive
+                ? 'Live job stream disconnected while job is still running. Status synced from server.'
+                : 'Live job stream disconnected unexpectedly; synced latest job status from server.',
+            )
+          }
+        })
+        .catch((err) => {
+          if (get().activeJobId !== jobId) return
+          const detail = err instanceof Error ? err.message : String(err)
+          if (wasActiveRun) {
+            set((s) => ({
+              jobStatus: resolveNextJobStatus(s.jobStatus, 'error'),
+              jobError: s.jobError ?? `Disconnected from job stream: ${detail}`,
+            }))
+          }
+          get().pushToast(
+            'error',
+            `Job stream disconnected and failed to sync status: ${detail}`,
+          )
+        })
     },
   )
 }
