@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import signal
+import sys
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,7 +53,67 @@ _WORKER_ENV_ALLOWLIST = (
 _WORKER_ENV_PREFIXES = ("CUDA_", "NVIDIA_", "CUDNN_", "TF_", "XLA_", "OMP_", "MKL_")
 
 
-def build_worker_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def _discover_venv_nvidia_lib_dirs(python_bin: str | Path | None) -> list[str]:
+    """Discover resolved nvidia/*/lib directories inside a Linux runtime venv's site-packages."""
+    if not python_bin or not sys.platform.startswith("linux"):
+        return []
+    raw = os.fspath(python_bin)
+    if not raw:
+        return []
+    if os.sep not in raw and (os.altsep is None or os.altsep not in raw):
+        resolved_which = shutil.which(raw)
+        if not resolved_which:
+            return []
+        raw = resolved_which
+    py_path = Path(os.path.abspath(raw))
+    bin_dir = py_path.parent
+    if bin_dir.name != "bin":
+        return []
+    try:
+        venv_root = bin_dir.parent.resolve()
+    except (OSError, ValueError):
+        return []
+    if not venv_root.is_dir() or venv_root == venv_root.parent:
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for lib_name in ("lib", "lib64"):
+        lib_base = venv_root / lib_name
+        if not lib_base.is_dir():
+            continue
+        try:
+            candidates = sorted(lib_base.glob("python*/site-packages/nvidia/*/lib"))
+        except OSError:
+            continue
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve(strict=True)
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_dir():
+                continue
+            if resolved == venv_root or not resolved.is_relative_to(venv_root):
+                continue
+            resolved_str = str(resolved)
+            if (
+                os.pathsep in resolved_str
+                or "\x00" in resolved_str
+                or "\n" in resolved_str
+                or "\r" in resolved_str
+            ):
+                continue
+            if resolved_str not in seen:
+                seen.add(resolved_str)
+                found.append(resolved_str)
+    found.sort()
+    return found
+
+
+def build_worker_env(
+    extra: dict[str, str] | None = None,
+    python_bin: str | Path | None = None,
+) -> dict[str, str]:
     """Return a minimal allowlisted environment for runtime subprocesses (no API keys/secrets)."""
     env: dict[str, str] = {}
     for k, v in os.environ.items():
@@ -60,6 +121,29 @@ def build_worker_env(extra: dict[str, str] | None = None) -> dict[str, str]:
             env[k] = v
     env["PYTHONPATH"] = str(BACKEND_DIR)
     env["PYTHONUNBUFFERED"] = "1"
+    nvidia_lib_dirs = _discover_venv_nvidia_lib_dirs(python_bin)
+    if nvidia_lib_dirs:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for entry in nvidia_lib_dirs:
+            if entry not in seen:
+                seen.add(entry)
+                merged.append(entry)
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        if existing_ld:
+            for raw_entry in existing_ld.split(os.pathsep):
+                if not raw_entry:
+                    continue
+                try:
+                    canonical = str(Path(raw_entry).resolve())
+                except (OSError, ValueError):
+                    canonical = raw_entry
+                if raw_entry in seen or canonical in seen:
+                    continue
+                seen.add(raw_entry)
+                seen.add(canonical)
+                merged.append(raw_entry)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
     if extra:
         env.update(extra)
     return env
@@ -305,7 +389,7 @@ class JobManager:
                     "formats": {},
                     "error": f"Interpreter not found at {py_bin}",
                 }
-            env = build_worker_env()
+            env = build_worker_env(python_bin=py_bin)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     py_bin,
@@ -637,7 +721,7 @@ class JobManager:
             rec.status = "running"
             self._persist_status(rec)
 
-        env = build_worker_env()
+        env = build_worker_env(python_bin=py_bin)
         timed_out = False
         export_cancelled = False
         rc = -1
