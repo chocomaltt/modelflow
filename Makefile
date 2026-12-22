@@ -34,7 +34,24 @@ test-api:
 	cd backend && PYTHONPATH=$(ROOT)/backend $(API_PY) -m pytest tests/api -q
 
 test-tf:
-	cd backend && PYTHONPATH=$(ROOT)/backend $(TF_PY) -m pytest tests/tf -q
+	@nvidia_libs=""; \
+	tf_bin=$$(dirname "$(TF_PY)"); \
+	if [ "$$(basename "$$tf_bin")" = "bin" ]; then \
+		tf_venv=$$(cd "$$(dirname "$$tf_bin")" 2>/dev/null && pwd -P) || tf_venv=""; \
+		if [ -n "$$tf_venv" ] && [ "$$tf_venv" != "/" ]; then \
+			for d in "$$tf_venv"/lib/python*/site-packages/nvidia/*/lib "$$tf_venv"/lib64/python*/site-packages/nvidia/*/lib; do \
+				if [ -d "$$d" ]; then \
+					rd=$$(cd "$$d" 2>/dev/null && pwd -P) || continue; \
+					case "$$rd" in "$$tf_venv"/*) ;; *) continue ;; esac; \
+					case ":$$nvidia_libs:" in *":$$rd:"*) ;; *) nvidia_libs="$${nvidia_libs:+$$nvidia_libs:}$$rd" ;; esac; \
+				fi; \
+			done; \
+		fi; \
+	fi; \
+	if [ -n "$$nvidia_libs" ]; then \
+		export LD_LIBRARY_PATH="$$nvidia_libs$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"; \
+	fi; \
+	cd backend && PYTHONPATH="$(ROOT)/backend" "$(TF_PY)" -m pytest tests/tf -q
 
 test-torch:
 	cd backend && PYTHONPATH=$(ROOT)/backend $(TORCH_PY) -m pytest tests/torch -q

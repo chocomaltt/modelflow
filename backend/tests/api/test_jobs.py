@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ import app.datasets.registry as reg
 import app.jobs.manager as jm_mod
 from app.datasets.prepare import prepare_dataset
 from app.datasets.sources import load_builtin_source
-from app.jobs.manager import JobManager
+from app.jobs.manager import JobManager, build_worker_env
 from app.main import create_app
 from mfcore.catalog import default_params
 
@@ -436,3 +437,238 @@ def test_ws_done_event_sets_status_done_before_broadcast(temp_env: Path):
                     assert persisted["status"] == "done"
                     break
             assert saw_done
+
+
+def _make_fake_venv_with_nvidia(base_dir: Path) -> tuple[Path, Path, Path, Path]:
+    """Create a synthetic Linux venv layout with nvidia/*/lib dirs and a symlinked bin/python."""
+    venv = base_dir / "tf_venv"
+    (venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py_bin = bin_dir / "python"
+    py_bin.symlink_to(sys.executable)
+
+    nvidia_root = venv / "lib" / "python3.13" / "site-packages" / "nvidia"
+    cublas_lib = nvidia_root / "cublas" / "lib"
+    cudnn_lib = nvidia_root / "cudnn" / "lib"
+    cublas_lib.mkdir(parents=True, exist_ok=True)
+    cudnn_lib.mkdir(parents=True, exist_ok=True)
+
+    # Mirror real venv lib64 -> lib symlink to verify resolved deduplication
+    (venv / "lib64").symlink_to("lib")
+    return venv, py_bin, cublas_lib.resolve(), cudnn_lib.resolve()
+
+
+def test_build_worker_env_discovers_and_prepends_venv_nvidia_libs(tmp_path: Path, monkeypatch):
+    venv, py_bin, cublas_lib, cudnn_lib = _make_fake_venv_with_nvidia(tmp_path)
+    nvidia_root = venv / "lib" / "python3.13" / "site-packages" / "nvidia"
+
+    # Non-directory entry and symlink escaping outside venv must be ignored
+    not_a_dir_pkg = nvidia_root / "notadir"
+    not_a_dir_pkg.mkdir(parents=True)
+    (not_a_dir_pkg / "lib").write_text("not a dir", encoding="utf-8")
+
+    outside_dir = tmp_path / "outside_libs"
+    outside_dir.mkdir()
+    escape_pkg = nvidia_root / "escape"
+    escape_pkg.mkdir(parents=True)
+    (escape_pkg / "lib").symlink_to(outside_dir)
+
+    # 1. LD_LIBRARY_PATH unset: venv nvidia/*/lib dirs are discovered in deterministic order
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    env = build_worker_env(python_bin=str(py_bin))
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(cublas_lib), str(cudnn_lib)]
+    assert str(outside_dir.resolve()) not in env["LD_LIBRARY_PATH"]
+    assert "notadir" not in env["LD_LIBRARY_PATH"]
+
+    # 2. Existing LD_LIBRARY_PATH preserved afterward, deduplicated (exact + lib64 alias + empty segments)
+    lib64_cublas = venv / "lib64" / "python3.13" / "site-packages" / "nvidia" / "cublas" / "lib"
+    monkeypatch.setenv(
+        "LD_LIBRARY_PATH",
+        os.pathsep.join(
+            [
+                "",
+                "/usr/local/cuda/lib64",
+                str(cudnn_lib),
+                str(lib64_cublas),
+                "/opt/custom/lib",
+                "/opt/custom/lib",
+                "",
+            ]
+        ),
+    )
+    env_merged = build_worker_env(python_bin=py_bin)
+    assert env_merged["LD_LIBRARY_PATH"].split(os.pathsep) == [
+        str(cublas_lib),
+        str(cudnn_lib),
+        "/usr/local/cuda/lib64",
+        "/opt/custom/lib",
+    ]
+
+
+def test_build_worker_env_noop_without_nvidia_dirs_or_non_linux(tmp_path: Path, monkeypatch):
+    # Backwards compatibility: no python_bin argument
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    env_no_py = build_worker_env()
+    assert "LD_LIBRARY_PATH" not in env_no_py
+    assert env_no_py["PYTHONUNBUFFERED"] == "1"
+
+    env_extra = build_worker_env({"CUSTOM_FLAG": "yes"})
+    assert env_extra["CUSTOM_FLAG"] == "yes"
+    assert "LD_LIBRARY_PATH" not in env_extra
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/existing/lib")
+    assert build_worker_env()["LD_LIBRARY_PATH"] == "/opt/existing/lib"
+
+    # CPU-only venv without nvidia/ directory -> clean no-op
+    cpu_venv = tmp_path / "cpu_venv"
+    (cpu_venv / "bin").mkdir(parents=True)
+    cpu_py = cpu_venv / "bin" / "python"
+    cpu_py.symlink_to(sys.executable)
+    (cpu_venv / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    assert "LD_LIBRARY_PATH" not in build_worker_env(python_bin=str(cpu_py))
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/existing/lib")
+    assert build_worker_env(python_bin=str(cpu_py))["LD_LIBRARY_PATH"] == "/opt/existing/lib"
+
+    # Non-bin script path or nonexistent path -> clean no-op
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    assert "LD_LIBRARY_PATH" not in build_worker_env(python_bin=str(tmp_path / "custom_wrapper.sh"))
+    assert "LD_LIBRARY_PATH" not in build_worker_env(python_bin=str(tmp_path / "missing" / "bin" / "python"))
+
+    # Non-Linux platform -> clean no-op even if nvidia/*/lib directories exist
+    _, gpu_py, _, _ = _make_fake_venv_with_nvidia(tmp_path)
+    monkeypatch.setattr(jm_mod.sys, "platform", "darwin")
+    assert "LD_LIBRARY_PATH" not in build_worker_env(python_bin=str(gpu_py))
+
+
+def test_build_worker_env_preserves_secret_stripping_with_python_bin(tmp_path: Path, monkeypatch):
+    _, py_bin, cublas_lib, cudnn_lib = _make_fake_venv_with_nvidia(tmp_path)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-openai-key")
+    monkeypatch.setenv("HF_TOKEN", "secret-hf-token")
+    monkeypatch.setenv("KAGGLE_KEY", "secret-kaggle-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-aws-key")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("TF_CPP_MIN_LOG_LEVEL", "2")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+
+    env = build_worker_env(python_bin=str(py_bin))
+    for secret_key in (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "HF_TOKEN",
+        "KAGGLE_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+    ):
+        assert secret_key not in env
+    assert env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert env["TF_CPP_MIN_LOG_LEVEL"] == "2"
+    assert env["NVIDIA_VISIBLE_DEVICES"] == "all"
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(cublas_lib), str(cudnn_lib)]
+
+
+def test_job_manager_propagates_venv_ld_library_path_to_probe_and_workers(temp_env: Path, monkeypatch):
+    venv = temp_env / "fake_rt_venv"
+    (venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    nvidia_root = venv / "lib" / "python3.13" / "site-packages" / "nvidia"
+    cublas_lib = (nvidia_root / "cublas" / "lib")
+    cudnn_lib = (nvidia_root / "cudnn" / "lib")
+    cublas_lib.mkdir(parents=True, exist_ok=True)
+    cudnn_lib.mkdir(parents=True, exist_ok=True)
+
+    capture_file = temp_env / "captured_ld.jsonl"
+    script = temp_env / "record_env_runtime.py"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+capture = Path({str(capture_file)!r})
+args = sys.argv[1:]
+ld = os.environ.get("LD_LIBRARY_PATH", "")
+
+if "-m" in args and "runtime.capabilities" in args:
+    with capture.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"kind": "probe", "ld": ld}}) + "\\n")
+    print(json.dumps({{
+        "available": True,
+        "version": "FakeRT 1.0",
+        "gpus": ["Fake RTX"],
+        "formats": {{"keras": ["none", "int8"]}},
+        "error": None,
+    }}))
+    sys.exit(0)
+
+if "-m" in args and "runtime.run_job" in args:
+    job_dir = Path(args[args.index("runtime.run_job") + 1])
+    is_export = "--export-only" in args
+    with capture.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"kind": "export" if is_export else "train", "ld": ld}}) + "\\n")
+    if is_export:
+        exp_item = {{
+            "format": "keras",
+            "quantization": "int8",
+            "file": "model.keras",
+            "size_bytes": 9,
+            "baseline_size_bytes": 9,
+            "metric_name": "accuracy",
+            "metric_value": 0.9,
+            "baseline_metric_value": 0.9,
+            "warnings": [],
+            "error": None,
+        }}
+        print(json.dumps({{"type": "export", "result": exp_item}}), flush=True)
+        sys.exit(0)
+    print(json.dumps({{"type": "status", "status": "running", "message": "Training"}}), flush=True)
+    (job_dir / "model.keras").write_bytes(b"FAKEKERAS")
+    (job_dir / "eval.json").write_text(json.dumps({{"metrics": {{"accuracy": 0.9}}, "confusion_matrix": None}}))
+    (job_dir / "history.json").write_text(json.dumps({{"epochs": []}}))
+    exp = [{{"format": "keras", "quantization": "none", "file": "model.keras", "size_bytes": 9, "baseline_size_bytes": 9, "metric_name": "accuracy", "metric_value": 0.9, "baseline_metric_value": 0.9, "warnings": [], "error": None}}]
+    (job_dir / "exports.json").write_text(json.dumps(exp))
+    print(json.dumps({{"type": "done", "summary": {{"metrics": {{"accuracy": 0.9}}, "exports": exp}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    bin_dir = venv / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py_wrapper = bin_dir / "python"
+    py_wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n", encoding="utf-8")
+    py_wrapper.chmod(0o755)
+
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    jm = JobManager(tf_python=str(py_wrapper), torch_python=str(py_wrapper))
+    app = create_app(job_manager=jm)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers={"X-ModelFlow-CSRF": "1"}) as client:
+        assert client.get("/api/health").status_code == 200
+        iris = load_builtin_source("iris")
+        prepare_dataset(iris["id"], {"target": "target"})
+        jid = client.post("/api/jobs", json=_sample_graph(iris["id"])).json()["job_id"]
+        for _ in range(50):
+            if client.get(f"/api/jobs/{jid}").json()["status"] == "done":
+                break
+            time.sleep(0.05)
+        assert client.get(f"/api/jobs/{jid}").json()["status"] == "done"
+
+        er = client.post(f"/api/jobs/{jid}/export", json={"format": "keras", "quantization": "int8"})
+        assert er.status_code == 200
+        for _ in range(50):
+            if not jm.jobs[jid].pending_exports:
+                break
+            time.sleep(0.05)
+        assert jm.jobs[jid].pending_exports == set()
+
+    records = [json.loads(ln) for ln in capture_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    expected = [str(cublas_lib.resolve()), str(cudnn_lib.resolve())]
+    by_kind = {r["kind"]: r["ld"].split(os.pathsep) for r in records}
+    assert set(by_kind.keys()) >= {"probe", "train", "export"}
+    assert by_kind["probe"] == expected
+    assert by_kind["train"] == expected
+    assert by_kind["export"] == expected
